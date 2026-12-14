@@ -71,7 +71,7 @@ The tag must exactly match the version in `pyproject.toml`, which is the
 project's single source of truth.
 
 After the release changes have passed pull-request checks and landed on
-`main`, push that exact tag (for example, `v0.1.2`). The production-wheel
+`main`, push that exact tag (for example, `v0.1.3`). The production-wheel
 workflow then:
 
 1. runs lint, native sanitizers, and the complete CPU/GPU correctness suite
@@ -87,13 +87,28 @@ workflow then:
 6. publishes to PyPI only after that smoke test succeeds; and
 7. repeats the installation and runtime checks from PyPI.
 
-For the Sonoma job, register a fresh runner in an isolated macOS 14 arm64 VM.
-Follow the repository's self-hosted runner setup and pass
-`--ephemeral --labels metal-graph-sonoma-RUN_ID` to `config.sh`, replacing
-`RUN_ID` with the numeric ID of the tag's production-wheels run. The VM
-needs network access to download CPython and dependencies. Use a disposable
-guest without host mounts or user credentials and save its runner logs
-before disposing of it after the job.
+For the Sonoma check, download the tagged run's artifact
+`metal-graph-wheels-COMMIT` from GitHub Actions and extract it in a directory
+outside the source checkout. On macOS 14 arm64, check out the tag and run
+`bash .github/scripts/smoke-sonoma-wheels.sh /path/to/artifact`. The script
+uses `uv` to install the five interpreters and writes `sonoma-proof.txt`
+after all five installs and CPU smoke tests pass. A disposable Sonoma VM
+works for this check.
+
+Copy the proof back to your release checkout if needed and submit it with
+your repository write credentials. Set `artifact_dir` to the extracted
+artifact directory and use the commit and numeric run ID from the tag's
+production-wheels run:
+
+```bash
+digest="$(shasum -a 256 "$artifact_dir/wheel-provenance/SHA256SUMS" | cut -d ' ' -f1)"
+proof_ref="refs/notes/sonoma/$run_id/$digest"
+git notes --ref="$proof_ref" add -F "$artifact_dir/sonoma-proof.txt" "$release_commit"
+git push origin "$proof_ref:$proof_ref"
+```
+
+The workflow validates the note on the tagged commit and checks the
+hashes of its five wheels before it publishes to TestPyPI.
 
 Do not rerun a partially published release with altered artifacts or use
 `skip-existing`. If a release fails after any upload, diagnose the existing

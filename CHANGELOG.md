@@ -4,6 +4,8 @@ All notable changes to metal-graph are documented here.
 
 ## Unreleased
 
+## 0.1.3 — 2026-12-14
+
 - Performance: GPU PageRank, personalized PageRank, batched `ppr_topk` and
   HITS gather every degree bin in one fused dispatch over a per-graph gather
   plan (built on the first GPU call for a graph, then cached), compute the
