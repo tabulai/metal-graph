@@ -17,7 +17,8 @@ concurrency:
 
 jobs:
   release-validation:
-    # Re-run the full suite on the exact tag commit before any publication.
+    # Re-run lint on the exact tag before publication. The wheel build also
+    # runs the full native and Python source suite on that same commit.
     if: github.event_name == 'push' && github.ref_type == 'tag'
     uses: ./.github/workflows/ci.yml
 
@@ -35,7 +36,12 @@ jobs:
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: |
+            3.10
+            3.11
+            3.12
+            3.14
+            3.13
 
       - name: Require a release tag matching the package version
         if: github.ref_type == 'tag'
@@ -74,6 +80,18 @@ jobs:
 
       - name: Install the Xcode Metal toolchain
         run: xcodebuild -downloadComponent MetalToolchain
+
+      - name: Run the native sanitizer and Python source tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_dir="$RUNNER_TEMP/metal-graph-source"
+          mkdir -p "$source_dir"
+          # The developer build copies extensions into its source tree.
+          # Test from a separate snapshot to keep wheel packaging clean.
+          git archive HEAD | tar -xf - -C "$source_dir"
+          cd "$source_dir"
+          bash .github/scripts/test-source.sh
 
       - name: Install the wheel builder
         run: python -m pip install "cibuildwheel==4.1.1"

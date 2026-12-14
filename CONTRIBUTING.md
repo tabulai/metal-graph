@@ -74,10 +74,10 @@ After the release changes have passed pull-request checks and landed on
 `main`, push that exact tag (for example, `v0.1.3`). The production-wheel
 workflow then:
 
-1. runs lint, native sanitizers, and the complete CPU/GPU correctness suite
-   against the exact tagged commit;
-2. builds, validates, and smoke-tests all five macOS 14-targeted wheels
-   through the CPU and GPU paths on macOS 26 Apple Silicon;
+1. runs lint against the exact tagged commit;
+2. uses one macOS 26 Apple Silicon runner for native sanitizers, the complete
+   CPU/GPU source suite, and the build and smoke tests for all five
+   macOS 14-targeted wheels;
 3. installs the same five wheels on macOS 14 Apple Silicon for CPU smoke
    tests and on macOS 15 Apple Silicon for GPU smoke tests;
 4. publishes those same artifacts to TestPyPI only after all correctness and
