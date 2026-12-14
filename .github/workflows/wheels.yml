@@ -186,27 +186,12 @@ jobs:
           retention-days: 90
 
   gpu-smoke:
-    name: >-
-      CPython ${{ matrix.python_version }} / macOS 15 / arm64 / forced GPU
+    name: CPython 3.10–3.14 / macOS 15 / arm64 / forced GPU
     needs: macos-arm64
     runs-on: macos-15
     timeout-minutes: 30
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - python_version: "3.10"
-            python_tag: cp310
-          - python_version: "3.11"
-            python_tag: cp311
-          - python_version: "3.12"
-            python_tag: cp312
-          - python_version: "3.13"
-            python_tag: cp313
-          - python_version: "3.14"
-            python_tag: cp314
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -214,37 +199,43 @@ jobs:
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: ${{ matrix.python_version }}
+          python-version: |
+            3.10
+            3.11
+            3.12
+            3.13
+            3.14
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: metal-graph-wheels-${{ github.sha }}
           path: release-artifact
 
-      - name: Install and exercise the forced-GPU path
+      - name: Install all five wheels and exercise the forced-GPU path
         shell: bash
         run: |
           set -euo pipefail
           test "$(uname -m)" = "arm64"
           test "$(sw_vers -productVersion | cut -d. -f1)" = "15"
-          proof_root="$RUNNER_TEMP/metal-graph-${{ matrix.python_tag }}-gpu"
-          python -m venv "$proof_root/venv"
-          proof_python="$proof_root/venv/bin/python"
-          wheels=(
-            release-artifact/wheelhouse/*-${{ matrix.python_tag }}-${{ matrix.python_tag }}-macosx_14_0_arm64.whl
-          )
-          test "${#wheels[@]}" -eq 1
-          wheel_path="$PWD/${wheels[0]}"
-          cd "$proof_root"
-          env -u PYTHONPATH "$proof_python" -I -m pip install \
-            --only-binary=:all: "$wheel_path"
-          env -u PYTHONPATH -u MG_FORCE_CPU -u MG_METALLIB MG_REQUIRE_GPU=1 \
-            "$proof_python" -I \
-            "$GITHUB_WORKSPACE/tests/wheel_smoke.py" \
-            --expect gpu \
-            --project-root "$GITHUB_WORKSPACE" \
-            --require-macos-major 15
-          env -u PYTHONPATH "$proof_python" -I -m pip check
+          wheelhouse="$GITHUB_WORKSPACE/release-artifact/wheelhouse"
+          for minor in 10 11 12 13 14; do
+            echo "::group::CPython 3.$minor"
+            python_tag="cp3$minor"
+            wheels=("$wheelhouse"/*-"$python_tag-$python_tag"-macosx_14_0_arm64.whl)
+            test "${#wheels[@]}" -eq 1
+            test -f "${wheels[0]}"
+            proof_root="$RUNNER_TEMP/metal-graph-$python_tag-gpu"
+            "python3.$minor" -m venv "$proof_root/venv"
+            proof_python="$proof_root/venv/bin/python"
+            cd "$proof_root"
+            env -u PYTHONPATH "$proof_python" -I -m pip install \
+              --only-binary=:all: "${wheels[0]}"
+            env -u PYTHONPATH -u MG_FORCE_CPU -u MG_METALLIB MG_REQUIRE_GPU=1 \
+              "$proof_python" -I "$GITHUB_WORKSPACE/tests/wheel_smoke.py" \
+              --expect gpu --project-root "$GITHUB_WORKSPACE" --require-macos-major 15
+            env -u PYTHONPATH "$proof_python" -I -m pip check
+            echo "::endgroup::"
+          done
 
   publish-testpypi:
     name: Publish wheels to TestPyPI

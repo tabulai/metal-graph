@@ -59,7 +59,7 @@ and the complete embedded Metal kernel library. A GitHub-hosted macOS 15
 Apple Silicon runner builds the macOS 14-targeted wheels. cibuildwheel
 installs each wheel outside the checkout with `PYTHONPATH` unset, runs strict
 Twine and `pip check`, and exercises the forced-CPU path. A separate macOS 15
-matrix validates forced-GPU execution with those same wheels. For a release
+job validates forced-GPU execution with those same wheels. For a release
 tag, a Sonoma arm64 runner verifies the artifact hashes and tests all five
 wheels in forced-CPU mode on macOS 14.
 
