@@ -72,6 +72,9 @@ jobs:
             echo "arm64=$(sysctl -in hw.optional.arm64)"
           } | tee wheel-provenance/macos26-arm64-build-runner.txt
 
+      - name: Install the Xcode Metal toolchain
+        run: xcodebuild -downloadComponent MetalToolchain
+
       - name: Install the wheel builder
         run: python -m pip install "cibuildwheel==4.1.1"
 
