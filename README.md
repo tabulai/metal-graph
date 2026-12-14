@@ -524,8 +524,9 @@ test.
   dominant tile state uses roughly 100 bytes per vertex. Oversized workloads
   raise a descriptive working-set error; `mode="cpu"` avoids that GPU limit.
   Above roughly 11 million vertices the tile state no longer fits the
-  default 1 GiB scratch pool, so part of it is allocated afresh on every
-  call; a larger `MG_SCRATCH_POOL_MB` keeps it cached.
+  default scratch pool (at most 1 GiB; see GPU memory), so part of it is
+  allocated afresh on every call; a larger `MG_SCRATCH_POOL_MB` keeps it
+  cached.
 - GPU top-k selection uses its bit-identical CPU fallback for tiny graphs
   (`V < 4096`), `k >= V`, and `k > 4096`. When a large group of exactly
   tied scores straddles the k-th place, the GPU selects the strictly
