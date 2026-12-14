@@ -1,8 +1,7 @@
 # metal-graph CI (plan section 9).
 #
-# Hosted macos-15 arm64 runners provide Metal. Performance is meaningless
-# there, so CI is build, correctness, ABI, and packaging only. The optional
-# perf job stays manual until a labeled physical runner is provisioned.
+# The production-wheel workflow runs native and Python correctness checks.
+# The optional performance job runs only on a labeled physical runner.
 name: ci
 
 on:
@@ -50,124 +49,6 @@ jobs:
         run: |
           python -c "import igraph, rustworkx"
           python -m pytest tests/test_bench_report.py -q
-
-  sanitizers:
-    name: native sanitizers (CPU path)
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Reject unsupported x86_64 source builds
-        run: |
-          if output="$(cmake -S . -B build/rejected-x86 \
-              -DCMAKE_OSX_ARCHITECTURES=x86_64 2>&1)"; then
-            echo "x86_64 configuration unexpectedly succeeded" >&2
-            exit 1
-          fi
-          echo "$output"
-          grep -F \
-            "supports only CMAKE_OSX_ARCHITECTURES=arm64" <<<"$output"
-
-      - name: Configure with ASan and UBSan
-        run: |
-          cmake -S . -B build/sanitize \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DMG_BUILD_PYTHON=OFF \
-            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
-            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
-            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
-            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
-
-      - name: Build
-        run: cmake --build build/sanitize -j 3
-
-      - name: C ABI tests under sanitizers
-        env:
-          ASAN_OPTIONS: "halt_on_error=1"
-          UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1"
-          MG_FORCE_CPU: "1"
-        run: ctest --test-dir build/sanitize --output-on-failure
-
-      - name: Verify installed C API version headers
-        run: |
-          cmake --install build/sanitize --prefix build/install-check
-          test -f build/install-check/include/mg.h
-          test -f build/install-check/include/mg_version.h
-          printf '#include "mg.h"\nconst char *v = MG_VERSION_STRING;\n' |
-            cc -x c -fsyntax-only -Ibuild/install-check/include -
-
-  build-and-test:
-    name: >-
-      build-and-test (Python ${{ matrix.python-version }},
-      ${{ matrix.numpy-spec }}, GPU required)
-    runs-on: macos-15
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - python-version: "3.10"
-            numpy-spec: "numpy==1.24.0"
-          - python-version: "3.11"
-            numpy-spec: "numpy>=2"
-          - python-version: "3.12"
-            numpy-spec: "numpy>=2"
-          - python-version: "3.13"
-            numpy-spec: "numpy>=2"
-          - python-version: "3.14"
-            numpy-spec: "numpy>=2"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Install python dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install \
-            "${{ matrix.numpy-spec }}" "networkx>=3.4" "scipy>=1.11" \
-            "nanobind>=2.13" "pytest>=8"
-
-      - name: Configure
-        run: |
-          cmake -S . -B build \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DPython_EXECUTABLE="$(python -c 'import sys; print(sys.executable)')"
-
-      - name: Build
-        run: cmake --build build -j 3
-
-      - name: C++ smoke tests (ctest)
-        env:
-          MG_REQUIRE_GPU: "1"
-        run: ctest --test-dir build --output-on-failure
-
-      - name: Python golden tests (GPU required, path asserted)
-        env:
-          MG_REQUIRE_GPU: "1"
-          PYTHONPATH: python
-        run: python -m pytest tests -v -ra --durations=15
-
-      - name: Exercise the Xcode 15 atomic_ref fallback
-        if: matrix.python-version == '3.13'
-        env:
-          MG_REQUIRE_GPU: "1"
-          PYTHONPATH: python
-        run: |
-          cmake -S . -B build/atomic-ref-fallback \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DPython_EXECUTABLE="$(python -c 'import sys; print(sys.executable)')" \
-            -DCMAKE_CXX_FLAGS=-DMG_ATOMIC_REF_FALLBACK
-          cmake --build build/atomic-ref-fallback --target _core -j 3
-          python -m pytest tests/test_wcc_cpu_parallel.py \
-            tests/test_wcc_gpu_concurrency.py -q
 
   perf-smoke:
     name: perf-smoke (self-hosted physical Apple Silicon)

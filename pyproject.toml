@@ -7,7 +7,7 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "metal-graph"
 # Single release-version source; numeric X.Y.Z is the project policy.
-version = "0.1.2"
+version = "0.1.3"
 description = "Metal-native graph analytics for Apple Silicon"
 authors = [{ name = "TabulAI" }]
 readme = "README.md"
@@ -94,7 +94,8 @@ test-command = [
   'env -u PYTHONPATH python -I -m pip install --force-reinstall --no-deps --only-binary=:all: "{wheel}"',
   'env -u PYTHONPATH python -I -m pip check',
   'env -u PYTHONPATH python -I -m twine check --strict "{wheel}"',
-  'env -u PYTHONPATH -u MG_REQUIRE_GPU -u MG_METALLIB MG_FORCE_CPU=1 python -I "{package}/tests/wheel_smoke.py" --expect cpu --project-root "{package}" --require-macos-major 14',
+  'env -u PYTHONPATH -u MG_REQUIRE_GPU -u MG_METALLIB MG_FORCE_CPU=1 python -I "{package}/tests/wheel_smoke.py" --expect cpu --project-root "{package}" --require-macos-major 26',
+  'env -u PYTHONPATH -u MG_FORCE_CPU -u MG_METALLIB MG_REQUIRE_GPU=1 python -I "{package}/tests/wheel_smoke.py" --expect gpu --project-root "{package}" --require-macos-major 26',
 ]
 test-environment = { PYTHONSAFEPATH = "1" }
 

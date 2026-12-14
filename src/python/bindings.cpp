@@ -322,6 +322,58 @@ nb::dict last_run_info() {
   return d;
 }
 
+// PRIVATE test hook (undocumented): snapshot of the alloc_scratch() buffer
+// pool. capacity_bytes is 0 when there is no pool (CPU-only mode,
+// MG_SCRATCH_POOL_MB=0, or MG_DEBUG_POISON_SCRATCH=1).
+nb::dict scratch_pool_stats() {
+  mg::ScratchPoolStats s;
+  {
+    nb::gil_scoped_release rel;
+    s = mg::Runtime::instance().scratch_pool_stats();
+  }
+  nb::list entry_bytes;  // oldest release first
+  for (std::size_t b : s.entry_bytes) entry_bytes.append(b);
+  nb::dict d;
+  d["capacity_bytes"] = s.capacity_bytes;
+  d["cached_bytes"] = s.cached_bytes;
+  d["entries"] = s.entries;
+  d["volatile_entries"] = s.volatile_entries;
+  d["entry_bytes"] = entry_bytes;
+  d["hits"] = s.hits;
+  d["misses"] = s.misses;
+  d["purged"] = s.purged;
+  return d;
+}
+
+// PRIVATE test hook: allocate one alloc_scratch() buffer of `nbytes` and
+// release it at once, driving the pool's reuse, eviction, purge and
+// allocation-failure paths without running an algorithm. The first
+// `fail_allocations` Metal allocations it attempts fail as if the device
+// were out of memory. Returns the buffer's MTL::PurgeableState while it was
+// held (2: non-volatile; queried without changing it), or 0 in CPU-only
+// mode.
+int debug_scratch_cycle(uint64_t nbytes, uint32_t fail_allocations) {
+  mg::Runtime& rt = mg::Runtime::instance();
+  struct Cancel {  // no injected failure outlives this call
+    mg::Runtime& rt;
+    ~Cancel() { rt.debug_fail_next_allocations(0); }
+  } cancel{rt};
+  rt.debug_fail_next_allocations(fail_allocations);
+  mg::BufferPtr b =
+      rt.alloc_scratch(static_cast<std::size_t>(nbytes), "mg.debug_scratch");
+  MTL::Buffer* m = b->mtl();
+  return m ? static_cast<int>(
+                 m->setPurgeableState(MTL::PurgeableStateKeepCurrent))
+           : 0;
+}
+
+// PRIVATE test hook: MTLDevice.currentAllocatedSize, the bytes of all Metal
+// resources this process has allocated on the device (0 in CPU-only mode).
+uint64_t debug_device_allocated_bytes() {
+  MTL::Device* d = mg::Runtime::instance().device();
+  return d ? static_cast<uint64_t>(d->currentAllocatedSize()) : 0;
+}
+
 // Private test hook for the exact parser/scheduler used by FrontierEngine.
 // Simulates a device that never sets `done`, making both bounded traversal
 // and the defensive termination guard observable without requiring a GPU.
@@ -428,6 +480,17 @@ NB_MODULE(_core, m) {
         "vertex_count"_a, "max_levels"_a, "encoded"_a = 0,
         "max_batches"_a = 8);
   m.def("has_gpu", [] { return mg::Runtime::instance().has_gpu(); },
+        nb::call_guard<nb::gil_scoped_release>());
+  m.def("empty_cache", [] { return mg::Runtime::instance().empty_cache(); },
+        nb::call_guard<nb::gil_scoped_release>());
+  // Private, test-only; no stability guarantee.
+  m.def("_scratch_pool_stats", &scratch_pool_stats);
+  m.def("_debug_scratch_cycle", &debug_scratch_cycle, "nbytes"_a,
+        "fail_allocations"_a = 0, nb::call_guard<nb::gil_scoped_release>());
+  m.def("_debug_purge_scratch_pool",
+        [] { return mg::Runtime::instance().debug_purge_scratch_pool(); },
+        nb::call_guard<nb::gil_scoped_release>());
+  m.def("_debug_device_allocated_bytes", &debug_device_allocated_bytes,
         nb::call_guard<nb::gil_scoped_release>());
   m.def("version", [] { return MG_VERSION_STRING; });
 }

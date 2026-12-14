@@ -82,11 +82,13 @@ uint32_t ReduceEngine::encode_residual(CommandBatch& cb, uint32_t count,
 void ReduceEngine::encode_pr_dangling_b(
     CommandBatch& cb, MGPprParams base, uint32_t n_active_dangling,
     bool has_iso_seed, Buffer* active_list, Buffer* values_b,
-    Buffer* partials_b, Buffer* seed_vertex, Buffer* seed_lane, Buffer* dst) {
+    Buffer* partials_b, Buffer* iter_scalars_b) {
   if (n_active_dangling == 0 && !has_iso_seed) return;
   MGPprDangFinParams fp{};
-  fp.seed_total = has_iso_seed ? base.seed_total : 0u;
   fp.active_mask = base.active_mask;
+  fp.has_iso = has_iso_seed ? 1u : 0u;
+  fp.alpha = base.alpha;
+  fp.one_minus_alpha = base.one_minus_alpha;
   if (n_active_dangling > kSingleTgMax) {
     MGPprParams p = base;
     p.count = n_active_dangling;
@@ -102,8 +104,7 @@ void ReduceEngine::encode_pr_dangling_b(
   Buffer* dummy = rt_.dummy().get();
   cb.dispatch(finalize_b_, &fp, sizeof(fp),
               {partials_b ? partials_b : dummy,
-               active_list ? active_list : dummy, seed_vertex, seed_lane,
-               values_b, dst},
+               active_list ? active_list : dummy, values_b, iter_scalars_b},
               1, MG_TG_SIZE);
 }
 

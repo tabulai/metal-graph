@@ -143,7 +143,7 @@ inline void topk_user(const Graph& g, const T* rank_canon, uint32_t stride,
   }
 }
 
-// Iteration batching: iterations to run before the next fp64 audit.
+// Iteration batching: iterations to run before the next convergence audit.
 inline int next_audit_batch(int done, int max_iter, int audit_interval) {
   int remaining = max_iter - done;
   return remaining < audit_interval ? remaining : audit_interval;

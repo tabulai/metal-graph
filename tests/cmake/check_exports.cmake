@@ -23,6 +23,7 @@ endforeach()
 
 set(expected
   _mg_bfs
+  _mg_empty_cache
   _mg_graph_create_from_coo
   _mg_graph_destroy
   _mg_graph_num_edges

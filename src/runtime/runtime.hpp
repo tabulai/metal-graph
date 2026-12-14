@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "../common/mg_common.hpp"
 
@@ -68,6 +69,20 @@ struct RunInfo {
   double final_delta_l1 = std::numeric_limits<double>::quiet_NaN();
 };
 
+// Snapshot of the alloc_scratch() buffer pool (tests and diagnostics).
+struct ScratchPoolStats {
+  std::size_t capacity_bytes = 0;  // 0: no pool (disabled or CPU-only)
+  std::size_t cached_bytes = 0;    // nominal size of the cached buffers
+  std::size_t entries = 0;
+  // Cached buffers macOS may reclaim (volatile, or already emptied). Metal
+  // suballocates buffers under one page (16 KiB) and keeps those resident.
+  std::size_t volatile_entries = 0;
+  uint64_t hits = 0;     // alloc_scratch() calls served from the pool
+  uint64_t misses = 0;   // pooled alloc_scratch() calls that allocated
+  uint64_t purged = 0;   // cached buffers dropped because macOS discarded them
+  std::vector<std::size_t> entry_bytes;  // per cached buffer, oldest first
+};
+
 // ---------------------------------------------------------------------------
 // Runtime singleton
 // ---------------------------------------------------------------------------
@@ -84,24 +99,51 @@ class Runtime {
   MTL::Device* device() const;        // nullptr in CPU-only mode
   MTL::CommandQueue* queue() const;   // nullptr in CPU-only mode
 
-  // Cached compute pipeline. `weighted` / `uniform_p` map to the function
-  // constants MG_FC_WEIGHTED / MG_FC_UNIFORM_P; kernels that do not declare
-  // a constant ignore the flag (cache key includes both flags regardless).
+  // Cached compute pipeline. `weighted` / `uniform_p` / `store_raw` map to
+  // the function constants MG_FC_WEIGHTED / MG_FC_UNIFORM_P /
+  // MG_FC_STORE_RAW; kernels that do not declare a constant ignore the flag
+  // (cache key includes every flag regardless).
   MTL::ComputePipelineState* pipeline(const char* kernel_name,
                                       bool weighted = false,
-                                      bool uniform_p = false);
+                                      bool uniform_p = false,
+                                      bool store_raw = false);
   // threadExecutionWidth of a pipeline (for sgs_per_tg host computations).
   uint32_t exec_width(MTL::ComputePipelineState* p) const;
 
   // Shared-mode tracked buffer (zero-initialized: MG guarantees this).
+  // When Metal cannot allocate a buffer (here or in alloc_scratch), the
+  // scratch pool is emptied and the allocation retried once before
+  // Error(out_of_memory).
   BufferPtr alloc(std::size_t bytes, const char* label);
   // Same, but contents are UNSPECIFIED: for scratch that the host or the GPU
   // fully writes before any read. Skipping the zero-fill skips its host
   // first-touch page faults, the dominant cost of a fresh V-sized buffer.
   // MG_DEBUG_POISON_SCRATCH=1 fills these buffers with 0xFF bytes instead.
+  //
+  // On a GPU, released scratch buffers return to a bounded process-wide
+  // pool and serve later requests of a similar size. Cached buffers are
+  // purgeable: macOS may discard them under memory pressure, and such a
+  // buffer is dropped rather than reused. Capacity: MG_SCRATCH_POOL_MB
+  // (MiB, read once at construction; 0 or negative disables the pool),
+  // default min(recommendedMaxWorkingSetSize / 8, 1 GiB). The pool is
+  // bypassed under MG_DEBUG_POISON_SCRATCH=1.
   BufferPtr alloc_scratch(std::size_t bytes, const char* label);
   // 16-byte dummy buffer for never-dereferenced bindings.
   BufferPtr dummy() const;
+
+  // ---- scratch pool ----
+  // Releases every cached scratch buffer and returns their total nominal
+  // size in bytes (0 without a pool). The pool stays enabled; buffers in
+  // use are unaffected and are cached again when released.
+  std::size_t empty_cache();
+  ScratchPoolStats scratch_pool_stats() const;
+  // Test hook: discards the contents of every cached buffer, as macOS may
+  // under memory pressure. Returns the number of buffers affected.
+  std::size_t debug_purge_scratch_pool();
+  // Test hook: the calling thread's next `n` Metal buffer allocations (from
+  // alloc or alloc_scratch, retries included) fail as if the device were
+  // out of memory; 0 cancels any that remain.
+  void debug_fail_next_allocations(unsigned n);
 
   // ---- planner ----
   void set_mode(ExecMode m);

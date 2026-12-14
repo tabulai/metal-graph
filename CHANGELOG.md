@@ -4,6 +4,46 @@ All notable changes to metal-graph are documented here.
 
 ## Unreleased
 
+## 0.1.3 — 2026-12-14
+
+- Performance: GPU PageRank, personalized PageRank, batched `ppr_topk` and
+  HITS gather every degree bin in one fused dispatch over a per-graph gather
+  plan (built on the first GPU call for a graph, then cached), compute the
+  PageRank convergence audit on the GPU, and reuse scratch buffers across
+  calls (see the scratch pool below). Isolated vertices (no in- or
+  out-edges) are tracked analytically instead of being summed into the
+  dangling mass every iteration, in constant time per query however many of
+  a batched query's seeds are isolated. GPU top-k selection stops refining a
+  query as soon as its candidate set fits, and finishes large exact-tie
+  groups at the k-th score on the GPU path with a host fill in ascending
+  user order instead of falling back to the CPU selection oracle. CPU
+  PageRank sums rows with a deterministic 4-way unrolled loop and parallel
+  reductions.
+- GPU scratch pool: GPU PageRank, personalized PageRank, `ppr_topk`, HITS
+  and WCC return their scratch buffers to a bounded, process-wide pool, so
+  repeat calls skip Metal buffer allocation and first-touch page faults. The
+  pool holds at most `MG_SCRATCH_POOL_MB` MiB (read once, when the runtime
+  initializes; default: the smaller of 1 GiB and one eighth of the GPU's
+  recommended working set; `0` or a negative value disables pooling) and
+  evicts the least recently released buffer first. Cached buffers are
+  purgeable, so macOS can reclaim them under memory pressure instead of the
+  pool keeping them resident for the life of the process; a reclaimed
+  buffer is dropped rather than reused. The new `metal_graph.empty_cache()`
+  and the additive C function `mg_empty_cache()` release every cached buffer
+  immediately and report the bytes released. When a Metal allocation fails,
+  the pool is emptied and the allocation retried once before an
+  out-of-memory error. Results do not depend on the pool.
+- GPU `pagerank` (with or without personalization), `ppr_topk` and HITS
+  scores can differ from 0.1.2 by a few float32 ulps (up to about 2e-6
+  relative on hub vertices), so `ppr_topk` near-ties can change order; CPU
+  `pagerank` (with or without personalization, but not CPU `ppr_topk` or
+  HITS) can differ in the last bit. Results stay deterministic, and exactly
+  tied ranks (for example the leaves of a hub, whatever their out-degrees)
+  remain exactly tied on the GPU. The GPU PageRank convergence audit now
+  adds fp32 per-block partial sums in fp64 instead of summing every vertex
+  in fp64; iteration counts can therefore differ when `V * tol` is at the
+  float32 noise floor.
+
 ## 0.1.2 — 2026-10-22
 
 - Exposed HITS convergence status and final hub L1 change through Python's

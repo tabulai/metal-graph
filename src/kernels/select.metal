@@ -5,16 +5,20 @@
 // patterns compared as uint32 order exactly like the values do — no
 // sign-flip mapping needed, and bit 31 is always 0.
 //
+// Scores are the final raw-rank tile state (the raw buffer written on audit
+// boundaries when rescaled, see MG_FC_STORE_RAW; else the final ping-pong
+// buffer), so the select and the CPU oracle read the same floats; nothing is
+// unscaled here.
+//
 // Optimizations:
-//   * Pass 0 optionally unscales contrib (rank/ows -> rank) in place in the
-//     same coalesced sequential pass, eliminating a separate RMW pass.
 //   * Per-lane early termination: as soon as (k - rem) + class_size <= cap
 //     (often already at pass 0 or pass 1!), that lane leaves pending_mask so
 //     subsequent passes skip it (or exit immediately if pending_mask == 0).
-//   * Exact O(k) tie-flood handling: if a lane still exceeds cap after pass 3,
-//     thresholds[lane] gets MG_TOPK_STRICT_GT_BIT set so compact collects only
-//     strictly-greater items (< k <= cap, zero tie-flood atomics) and the host
-//     fills the tie tail in O(k) ascending user order.
+//   * Tie-flood handling without tie atomics: if a lane still exceeds cap
+//     after pass 3, thresholds[lane] gets MG_TOPK_STRICT_GT_BIT set so
+//     compact collects only strictly-greater items (< k <= cap) and the host
+//     fills the tie tail by scanning users in ascending order until k slots
+//     are filled (O(V) per such lane in the worst case).
 // SPDX-License-Identifier: Apache-2.0
 
 #include <metal_stdlib>
@@ -27,11 +31,10 @@ static_assert(MG_PPR_TILE == 8u, "a vertex's lanes are two float4s");
 
 kernel void mg_topk_hist_b(
     constant MGTopkParams& p           [[buffer(0)]],
-    device float4* rank4_b             [[buffer(1)]],
-    device const float* out_weight_sum [[buffer(2)]],
-    device const uint* thresholds      [[buffer(3)]],
-    device const uint* select_state    [[buffer(4)]],
-    device atomic_uint* hist           [[buffer(5)]],
+    device const float4* rank4_b       [[buffer(1)]],
+    device const uint* thresholds      [[buffer(2)]],
+    device const uint* select_state    [[buffer(3)]],
+    device atomic_uint* hist           [[buffer(4)]],
     uint gid       [[thread_position_in_grid]],
     uint grid_size [[threads_per_grid]],
     uint tid       [[thread_index_in_threadgroup]],
@@ -48,8 +51,6 @@ kernel void mg_topk_hist_b(
   const uint pmask = (p.pass == 0u) ? 0u : (0xFFFFFFFFu << (shift + 8u));
   const bool active_lo = (mask & 0x0Fu) != 0u;
   const bool active_hi = (mask & 0xF0u) != 0u;
-  const bool do_unscale =
-      (p.pass == 0u) && ((p.flags & MG_TOPK_FLAG_UNSCALE_OWS) != 0u);
   uint prefix[MG_PPR_TILE];
   if (p.pass != 0u) {
     for (uint t = 0u; t < MG_PPR_TILE; ++t) prefix[t] = thresholds[t];
@@ -57,13 +58,8 @@ kernel void mg_topk_hist_b(
 
   if (p.pass == 0u) {
     for (uint v = gid; v < p.v_count; v += grid_size) {
-      const float ow = do_unscale ? out_weight_sum[v] : 0.0f;
       if (active_lo) {
-        float4 lo = rank4_b[2ul * v];
-        if (ow > 0.0f) {
-          lo *= ow;
-          rank4_b[2ul * v] = lo;
-        }
+        const float4 lo = rank4_b[2ul * v];
         const uint b[4] = {as_type<uint>(lo.x), as_type<uint>(lo.y),
                            as_type<uint>(lo.z), as_type<uint>(lo.w)};
         for (uint t = 0u; t < 4u; ++t) {
@@ -75,11 +71,7 @@ kernel void mg_topk_hist_b(
         }
       }
       if (active_hi) {
-        float4 hi = rank4_b[2ul * v + 1ul];
-        if (ow > 0.0f) {
-          hi *= ow;
-          rank4_b[2ul * v + 1ul] = hi;
-        }
+        const float4 hi = rank4_b[2ul * v + 1ul];
         const uint b[4] = {as_type<uint>(hi.x), as_type<uint>(hi.y),
                            as_type<uint>(hi.z), as_type<uint>(hi.w)};
         for (uint t = 0u; t < 4u; ++t) {
@@ -133,7 +125,10 @@ kernel void mg_topk_hist_b(
 // ONE threadgroup: each pending lane selects its next radix byte. If the
 // >=-threshold class already fits in p.cap, the lane finishes immediately and
 // drops out of pending_mask; if it still exceeds p.cap on pass 3, bit 31
-// (MG_TOPK_STRICT_GT_BIT) is set on thresholds[lane].
+// (MG_TOPK_STRICT_GT_BIT) is set on thresholds[lane]. Every thread reads
+// pending_mask on entry, so the new mask is stored only after the barrier
+// (an earlier store could make a late simdgroup return early, skipping the
+// barrier and its share of the histogram reset).
 kernel void mg_topk_digit_b(
     constant MGTopkParams& p     [[buffer(0)]],
     device atomic_uint* hist     [[buffer(1)]],
@@ -183,12 +178,10 @@ kernel void mg_topk_digit_b(
       my_pending = 1u << l;
     }
   }
-  if (sg_in_tg == 0u) {
-    // Disjoint bit per lane 0..7 => simd_sum == bitwise OR.
-    const uint next_pending = simd_sum(my_pending);
-    if (lane == 0u) select_state[MG_TOPK_STATE_PENDING] = next_pending;
-  }
+  // Disjoint bit per lane 0..7 => simd_sum == bitwise OR.
+  const uint next_pending = (sg_in_tg == 0u) ? simd_sum(my_pending) : 0u;
   threadgroup_barrier(mem_flags::mem_device);
+  if (tid == 0u) select_state[MG_TOPK_STATE_PENDING] = next_pending;
   for (uint i = tid; i < MG_PPR_TILE * 256u; i += tg_size)
     atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
 }

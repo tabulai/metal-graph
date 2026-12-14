@@ -88,11 +88,29 @@ typedef int32_t mg_i32;
 #define MG_SCALAR_ISO_SCALE      1u  // (1-a) + a*D_{iter-1} for isolated rows
 #define MG_SCALAR_ISO_SCALE_PREV 2u  // previous iteration's isolated scale
 #define MG_SCALARS_LEN           4u
-// Batched variant uses float[MG_PPR_TILE]: dangling mass per query lane.
+// Batched variant (iter_scalars_b, float[MG_PPR_SCALARS_B_LEN]):
+//   [lane]               dangling mass D of query lane (updated per iteration)
+//   [MG_PPR_TILE + lane] sum of the lane's isolated-seed weights (host-written
+//                        once per tile, read-only on the GPU)
+#define MG_PPR_SCALARS_B_LEN (2u * MG_PPR_TILE)
 
 // Fused gather flags
 #define MG_PR_FLAG_RESCALE_OWS 1u  // write contrib = rank / ows (for ows > 0)
 #define MG_PR_FLAG_RAW_GATHER  2u  // HITS: write acc directly (no alpha/pvec)
+#define MG_PR_FLAG_STORE_RAW   4u  // seed scatter: also add/assign raw rank
+//
+// Rescaled ("contrib") iteration, used when ows_safe_rescale: the gather
+// reads contrib = rank / ows (rank itself where ows == 0) and every
+// iteration stores contrib (MG_PR_FLAG_RESCALE_OWS), so the ping-pong state,
+// the residual audit and therefore the iteration counts are those of the
+// contrib iteration. The LAST iteration of every audit batch additionally
+// stores the raw rank it computed into a separate raw buffer (gather and
+// tiled-finalize pipelines specialized with MG_FC_STORE_RAW; the seed
+// scatter via MG_PR_FLAG_STORE_RAW), and the final output is read from
+// there. Never
+// rebuild rank as fl(fl(r / ows) * ows): that shifts it by up to ~3 ulps
+// depending on ows and splits exact ties (e.g. a hub's leaves with
+// different out-degrees).
 
 // Batched seed_lane bit marking an isolated (in_deg == 0 && out_deg == 0) seed
 #define MG_PPR_SEED_ISO_BIT 0x100u
@@ -110,16 +128,22 @@ typedef int32_t mg_i32;
 // fc1: MG_FC_UNIFORM_P (bool) — single-query PageRank kernels use
 //      MGPrParams.p_uniform instead of reading the pvec buffer. When true
 //      the pvec slot gets the dummy buffer.
+// fc2: MG_FC_STORE_RAW (bool) — PageRank / batched-PPR gather and tiled
+//      finalize kernels also write the raw rank to their raw buffer slot
+//      (audit-boundary iterations of the rescaled iteration). Specialized
+//      rather than a runtime flag so every other iteration runs code with
+//      no raw-store path. When false the raw slot gets the dummy buffer.
 #define MG_FC_WEIGHTED 0
 #define MG_FC_UNIFORM_P 1
+#define MG_FC_STORE_RAW 2
 
 // ---------------------------------------------------------------------------
 // Parameter structs
 // ---------------------------------------------------------------------------
 
 // --- PageRank (single query) ---
-// Used by: mg_pr_prepare, mg_pr_gather_{tg,sg,thread}, mg_pr_zero_fill,
-//          mg_pr_dangling_partials, mg_pr_residual_partials
+// Used by: mg_pr_prepare, mg_pr_init_*_contrib, mg_pr_dangling_partials,
+//          mg_sum_partials
 typedef struct MGPrParams {
   float alpha;            // damping
   float one_minus_alpha;  // 1 - alpha
@@ -132,8 +156,8 @@ typedef struct MGPrParams {
 } MGPrParams;
 
 // --- Batched PPR (tile of MG_PPR_TILE query lanes) ---
-// Used by: mg_pr_prepare_b, mg_pr_gather_{tg,sg,thread}_b, mg_pr_seed_scatter_b,
-//          mg_pr_dangling_partials_b, mg_pr_residual_partials_b
+// Used by: mg_pr_prepare_b, mg_pr_tile_zero_b, mg_pr_seed_init_b,
+//          mg_pr_seed_scatter_b, mg_pr_dangling_partials_b
 // active_mask: bit t set => query lane t still iterating. Kernels must leave
 // rank_next of inactive lanes equal to rank_cur (copy-through), so frozen
 // lanes survive the ping-pong.
@@ -151,8 +175,7 @@ typedef struct MGPprParams {
 // --- Generic reduce finalize ---
 // mg_reduce_finalize: sums `n_partials` floats from partials buffer and
 // writes the total into dst[dst_index]. Runs as ONE threadgroup.
-// mg_reduce_finalize_b: same but per query lane; partials are laid out
-// partials[block * MG_PPR_TILE + lane], writes dst[lane] for each lane.
+// (mg_reduce_finalize_b takes MGPprDangFinParams; see below.)
 typedef struct MGReduceParams {
   mg_u32 n_partials;  // number of partial values (per lane for _b)
   mg_u32 dst_index;   // slot in dst (ignored by _b)
@@ -206,12 +229,20 @@ typedef struct MGPrDangFinParams {
   mg_u32 pad2;
 } MGPrDangFinParams;
 
-// --- Batched PPR dangling finalize (with isolated seeds) ---
+// --- Batched PPR dangling finalize (with isolated-seed mass) ---
+// Isolated seeds (MG_PPR_SEED_ISO_BIT) are assigned w * ((1-a) + a*D_prev)
+// by mg_pr_seed_scatter_b, so a lane's isolated-seed mass is that scale
+// times iter_scalars_b[MG_PPR_TILE + lane] (O(1), like the single-query
+// MG_SCALAR_ISO_SCALE term) instead of a walk over the seeds.
 typedef struct MGPprDangFinParams {
   mg_u32 n_partials;   // 0 when active_dangling empty or single-TG direct
   mg_u32 n_active;     // used by single-TG direct reduce
-  mg_u32 seed_total;   // total tile seeds (only MG_PPR_SEED_ISO_BIT added)
   mg_u32 active_mask;  // bits [0, MG_PPR_TILE)
+  mg_u32 has_iso;      // nonzero: add the analytic isolated-seed mass
+  float alpha;
+  float one_minus_alpha;
+  mg_u32 pad0;
+  mg_u32 pad1;
 } MGPprDangFinParams;
 
 // --- Residual audit partials (single + batched) ---
@@ -307,10 +338,10 @@ typedef struct MGWccLinkParams {
 // cap = k + MG_TOPK_TIE_SLACK candidate slots per lane. When a lane's
 // >=-threshold class still exceeds cap after pass 3, thresholds[lane] gets
 // MG_TOPK_STRICT_GT_BIT set so compact collects only strictly-greater items
-// (< k <= cap) and the host fills the exact tie tail in O(k) ascending user
-// order.
+// (< k <= cap, no tie-flood atomics) and the host fills the exact tie tail
+// by scanning users in ascending order until k slots are filled (O(V) per
+// such lane in the worst case).
 #define MG_TOPK_TIE_SLACK 2048u
-#define MG_TOPK_FLAG_UNSCALE_OWS 1u        // pass 0: unscale rank_b by ows > 0
 #define MG_TOPK_STRICT_GT_BIT 0x80000000u  // high bit in thresholds[lane]
 // select_state layout: [0..7] remaining, [8..15] class_size, [16] pending_mask
 #define MG_TOPK_STATE_PENDING (2u * MG_PPR_TILE)
@@ -321,7 +352,7 @@ typedef struct MGTopkParams {
   mg_u32 cap;
   mg_u32 active_mask;  // lanes carrying queries in this tile
   mg_u32 pass;         // radix pass 0..3 (hist / digit kernels)
-  mg_u32 flags;        // MG_TOPK_FLAG_*
+  mg_u32 pad0;
   mg_u32 pad1;
   mg_u32 pad2;
 } MGTopkParams;
@@ -367,6 +398,9 @@ typedef struct MGScanParams {
 // mg_pr_gather_fused — single-dispatch fused gather across all GpuGatherPlan
 //   bins [n_tiles | n_tg | sg32_tgs | sg16_tgs | sg8_tgs | sg4_tgs | th_tgs |
 //   zero_tgs] [fc: WEIGHTED, UNIFORM_P]
+//   [fc: STORE_RAW] (audit boundaries) also writes raw rank to raw_out.
+//   flags: MG_PR_FLAG_RESCALE_OWS stores contrib, else raw rank;
+//   MG_PR_FLAG_RAW_GATHER stores acc (HITS).
 //   b0 MGFusedPrParams
 //   b1 vertices        (const uint32, V)    packed by bin (tiled..zact, iso)
 //   b2 tile_owner      (const uint32, n_tiles)  index into vertices[0..n_tiled)
@@ -380,11 +414,13 @@ typedef struct MGScanParams {
 //   b10 pvec           (const float, V; dummy when UNIFORM_P or HITS)
 //   b11 weights        (const float, E; dummy when !WEIGHTED)
 //   b12 tile_partials  (float, n_tiles)     per-tile partial sums
+//   b13 raw_out        (float, V; dummy unless STORE_RAW)
 //
-// mg_pr_tiled_finalize — grid: ceil(n_tiled / sgs_per_tg) [fc: UNIFORM_P]
+// mg_pr_tiled_finalize — grid: ceil(n_tiled / sgs_per_tg)
+//   [fc: UNIFORM_P, STORE_RAW]
 //   One simdgroup per tiled vertex; sums tile_partials in fixed stride order.
 //   b0 MGFusedPrParams; b1 vertices; b2 tiled_tile_off; b3 tile_partials;
-//   b4 out_buf; b5 out_weight_sum; b6 iter_scalars; b7 pvec
+//   b4 out_buf; b5 out_weight_sum; b6 iter_scalars; b7 pvec; b8 raw_out
 //
 // mg_pr_dangling_partials — grid-stride over active_dangling (n_blocks tgs)
 //   b0 MGPrParams (count = n_active_dangling)
@@ -408,38 +444,51 @@ typedef struct MGScanParams {
 //   b0 MGReduceParams; b1 partials (const float); b2 dst (float)
 //
 // ======================= batched PPR (spmv.metal, reduce.metal) ============
-// State layout: rank/contrib are float[V * MG_PPR_TILE], vertex-major
-// interleaved (two float4s per vertex). iter_scalars_b is float[MG_PPR_TILE].
+// State layout: rank/contrib/raw are float[V * MG_PPR_TILE], vertex-major
+// interleaved (two float4s per vertex). iter_scalars_b is
+// float[MG_PPR_SCALARS_B_LEN] (see MG_PPR_SCALARS_B_LEN). In the rescaled
+// iteration the tile also has a raw buffer: audit-boundary iterations write
+// the raw rank of every ACTIVE lane there (STORE_RAW pipelines plus the seed
+// scatter's MG_PR_FLAG_STORE_RAW), so a lane that freezes keeps its final
+// raw rank in it while the others continue.
 //
 // mg_pr_prepare_b — fallback only when !ows_safe_rescale, grid: ceil(V/TG)
 //   b0 MGPprParams (count = V); b1 rank4_cur_b; b2 out_weight_sum; b3 contrib4_b
 //
 // mg_pr_tile_zero_b — tile init step 1, grid: ceil(V / MG_TG_SIZE)
-//   Zeroes all of buf0 and isolated vertices (pad0=n_iso, pad1=off_iso) of buf1.
-//   b0 MGPprParams; b1 buf0_4; b2 buf1_4; b3 vertices
+//   Zeroes all of buf0 and isolated vertices (pad0=n_iso, pad1=off_iso) of buf1
+//   and of raw4_b (the raw buffer on a call's first tile; buf1 again on later
+//   tiles, whose host clears only the previous tile's isolated-seed raw
+//   slots, and when there is no raw buffer).
+//   b0 MGPprParams; b1 buf0_4; b2 buf1_4; b3 vertices; b4 raw4_b
 //
 // mg_pr_seed_init_b — tile init step 2, grid: ceil(seed_total / MG_TG_SIZE)
 //   b0 MGPprParams (count = seed_total, pad0 = MG_PR_FLAG_RESCALE_OWS?)
 //   b1 seed_vertex; b2 seed_lane; b3 seed_weight; b4 out_weight_sum; b5 buf0
 //
-// mg_pr_gather_fused_b — single-dispatch fused batched gather [fc: WEIGHTED]
+// mg_pr_gather_fused_b — single-dispatch fused batched gather
+//   [fc: WEIGHTED, STORE_RAW]
 //   Covers all non-isolated vertices (include_iso = false); active lanes assign
-//   alpha*acc (/ ows when RESCALE_OWS), inactive lanes copy cur4_b.
+//   alpha*acc (/ ows when RESCALE_OWS), inactive lanes copy cur4_b. With
+//   STORE_RAW active lanes also write alpha*acc to raw4_b.
 //   b0 MGFusedPprParams
 //   b1 vertices; b2 tile_owner; b3 tile_first; b4 row_offsets; b5 col_indices;
 //   b6 contrib4_b; b7 out4_b; b8 cur4_b; b9 out_weight_sum;
-//   b10 weights (dummy when !WEIGHTED); b11 tile_partials_b (n_tiles * TILE)
+//   b10 weights (dummy when !WEIGHTED); b11 tile_partials_b (n_tiles * TILE);
+//   b12 raw4_b (dummy unless STORE_RAW)
 //
-// mg_pr_tiled_finalize_b — grid: ceil(n_tiled / sgs_per_tg)
+// mg_pr_tiled_finalize_b — grid: ceil(n_tiled / sgs_per_tg) [fc: STORE_RAW]
 //   b0 MGFusedPprParams; b1 vertices; b2 tiled_tile_off; b3 partials4_b;
-//   b4 out4_b; b5 cur4_b; b6 out_weight_sum
+//   b4 out4_b; b5 cur4_b; b6 out_weight_sum; b7 raw4_b
 //
 // mg_pr_seed_scatter_b — grid: ceil(seed_total / MG_TG_SIZE), thread/seed
-//   b0 MGPprParams (count = seed_total, pad0 = MG_PR_FLAG_RESCALE_OWS?)
+//   b0 MGPprParams (count = seed_total, pad0 = MG_PR_FLAG_RESCALE_OWS |
+//   MG_PR_FLAG_STORE_RAW as for the gather of this iteration)
 //   b1 seed_vertex; b2 seed_lane (bits 0..7 lane, bit 8 MG_PPR_SEED_ISO_BIT);
-//   b3 seed_weight; b4 iter_scalars_b; b5 out_weight_sum; b6 out_b; b7 cur_b
-//   Non-isolated active: out_b += add (/ ows if rescaled); isolated active:
-//   out_b = add; isolated inactive: out_b = cur_b.
+//   b3 seed_weight; b4 iter_scalars_b; b5 out_weight_sum; b6 out_b; b7 cur_b;
+//   b8 raw_b (dummy unless MG_PR_FLAG_STORE_RAW)
+//   Non-isolated active: out_b += add (/ ows if rescaled), raw_b += add;
+//   isolated active: out_b = raw_b = add; isolated inactive: out_b = cur_b.
 //
 // mg_pr_dangling_partials_b — grid-stride over active_dangling
 //   b0 MGPprParams (count = n_active_dangling); b1 dangling_list; b2 buf4_b;
@@ -447,9 +496,10 @@ typedef struct MGScanParams {
 //
 // mg_reduce_finalize_b — grid: exactly 1 tg of MG_TG_SIZE
 //   Sums partials4 (n_partials > 0) or active_list directly (n_partials == 0 &&
-//   n_active > 0), then adds isolated seeds (MG_PPR_SEED_ISO_BIT) per active lane.
-//   b0 MGPprDangFinParams; b1 partials4; b2 active_list; b3 seed_vertex;
-//   b4 seed_lane; b5 buf4_b; b6 dst (float, TILE)
+//   n_active > 0); with has_iso adds ((1-a) + a*D_prev) * iso_w[lane]. Writes
+//   iter_scalars_b[lane] = D for each active lane.
+//   b0 MGPprDangFinParams; b1 partials4; b2 active_list; b3 buf4_b;
+//   b4 iter_scalars_b (float, MG_PPR_SCALARS_B_LEN)
 //
 // mg_pr_residual_partials_b — grid-stride L1 diff over vertices[0..count)
 //   b0 MGPrResParams (count, flags, active_mask); b1 vertices; b2 buf4_a;
@@ -585,10 +635,18 @@ typedef struct MGScanParams {
 // histogram refinement over raw IEEE bits (PageRank scores are >= 0, so
 // unsigned bit order == value order), then compact EVERY candidate with
 // bits >= threshold. The host finishes with a tiny exact sort of the
-// k..k+ties candidates under the (score desc, user index asc) tie rule; a
-// lane whose >=-threshold class overflows cap falls back to the CPU
-// selection oracle wholesale. The candidate SET is deterministic (append
-// order is not; the host sort restores full output determinism).
+// k..k+ties candidates under the (score desc, user index asc) tie rule. A
+// lane whose >=-threshold class still overflows cap after pass 3 compacts
+// only the strictly greater scores (MG_TOPK_STRICT_GT_BIT), and the host
+// fills the tie tail in ascending user order; the CPU selection oracle runs
+// only if the counts are inconsistent or the fill comes up short. The
+// candidate SET is deterministic (append order is not; the host sort
+// restores full output determinism).
+//
+// Scores are the final raw-rank tile state that ppr_tiles hands to on_tile
+// (the raw buffer written on audit boundaries when rescaled, see
+// MG_FC_STORE_RAW; else the final ping-pong buffer), so no unscaling happens
+// here and the GPU select and the CPU oracle read the same floats.
 //
 // Threshold = up to 4 passes (pass = 0..3) of mg_topk_hist_b then
 // mg_topk_digit_b in one encoder; the host zeroes hist and thresholds and sets
@@ -596,18 +654,19 @@ typedef struct MGScanParams {
 // Lanes finish early as soon as (k - rem) + class_size <= cap; lanes still
 // exceeding cap at pass 3 set MG_TOPK_STRICT_GT_BIT on thresholds[lane].
 // mg_topk_hist_b — grid: any number of tgs of MG_TG_SIZE (grid-stride)
-//   b0 MGTopkParams (pass, flags = MG_TOPK_FLAG_UNSCALE_OWS?)
-//   b1 rank_b (float4, V*TILE/4; unscaled in place on pass 0 when flagged)
-//   b2 out_weight_sum (const float, V)
-//   b3 thresholds (const uint32, TILE)  prefix decided by earlier passes
-//   b4 select_state (const uint32, MG_TOPK_STATE_LEN)  reads pending_mask
-//   b5 hist (atomic_uint, TILE*256)  += per-lane counts of digits 1..255
+//   b0 MGTopkParams (pass)
+//   b1 rank_b (const float4, V*TILE/4)
+//   b2 thresholds (const uint32, TILE)  prefix decided by earlier passes
+//   b3 select_state (const uint32, MG_TOPK_STATE_LEN)  reads pending_mask
+//   b4 hist (atomic_uint, TILE*256)  += per-lane counts of digits 1..255
 // mg_topk_digit_b — grid: exactly 1 tg of MG_TG_SIZE
 //   b0 MGTopkParams (k <= v_count required; pass)
 //   b1 hist (atomic_uint, TILE*256)  read, then zeroed for the next pass
 //   b2 thresholds (uint32, TILE)  |= selected digit (| STRICT_GT_BIT on pass 3
 //      if total_ge > cap)
 //   b3 select_state (uint32, MG_TOPK_STATE_LEN)  remaining, class_size, pending
+//      (pending_mask is rewritten only after a threadgroup barrier, once
+//      every thread has read it)
 // mg_topk_compact_b — grid: ceil(V / MG_TG_SIZE), thread per vertex
 //   b0 MGTopkParams
 //   b1 rank_b (const float4); b2 thresholds (const uint32)

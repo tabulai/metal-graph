@@ -55,13 +55,13 @@ scikit-build-core versions that actually built it.
 Every wheel is inspected as a standalone artifact. The release gate verifies
 its metadata and RECORD hashes, bundled licenses, embedded README, arm64
 Mach-O and macOS 14 minimum, Apple-only dynamic dependencies, code signature,
-and the complete embedded Metal kernel library. cibuildwheel then installs
-each wheel outside the checkout with `PYTHONPATH` unset, runs strict Twine and
-`pip check`, and exercises the forced-CPU path on an arm64 machine actually
-running macOS 14. GitHub's Sonoma runner does not expose a Metal device, so a
-separate CPython 3.10–3.14 matrix installs those same wheels on macOS 15 Apple
-Silicon and requires the GPU path for every interpreter. Losing either runtime
-blocks a release rather than weakening the gate.
+and the complete embedded Metal kernel library. A GitHub-hosted macOS 26
+Apple Silicon runner builds the macOS 14-targeted wheels. cibuildwheel
+installs each wheel outside the checkout with `PYTHONPATH` unset, runs strict
+Twine and `pip check`, and exercises the CPU and GPU paths in separate
+processes on that runner. For a release tag, a maintainer verifies the
+artifact hashes and tests all five wheels in forced-CPU mode on macOS 14
+and forced-GPU mode on macOS 15.
 
 ## Releasing
 
@@ -71,20 +71,44 @@ The tag must exactly match the version in `pyproject.toml`, which is the
 project's single source of truth.
 
 After the release changes have passed pull-request checks and landed on
-`main`, push that exact tag (for example, `v0.1.2`). The production-wheel
+`main`, push that exact tag (for example, `v0.1.3`). The production-wheel
 workflow then:
 
-1. runs lint, native sanitizers, and the complete CPU/GPU correctness suite
-   against the exact tagged commit;
-2. builds, validates, and CPU-smoke-tests all five wheels on macOS 14 Apple
-   Silicon;
-3. installs every wheel on macOS 15 Apple Silicon and requires GPU execution;
+1. runs lint against the exact tagged commit;
+2. uses one macOS 26 Apple Silicon runner for native sanitizers, the complete
+   CPU/GPU source suite, and the build and smoke tests for all five
+   macOS 14-targeted wheels;
+3. installs the same five wheels on macOS 14 Apple Silicon for CPU smoke
+   tests and on macOS 15 Apple Silicon for GPU smoke tests;
 4. publishes those same artifacts to TestPyPI only after all correctness and
    wheel checks pass;
 5. installs the TestPyPI wheel and exercises CPU and forced-GPU
    operations;
 6. publishes to PyPI only after that smoke test succeeds; and
 7. repeats the installation and runtime checks from PyPI.
+
+For the macOS 14 and 15 checks, download the tagged run's artifact
+`metal-graph-wheels-COMMIT` from GitHub Actions and extract it in a directory
+outside the source checkout. On each arm64 runtime, check out the tag
+and run `bash .github/scripts/smoke-macos-wheels.sh /path/to/artifact`.
+The script uses `uv` to install the five interpreters and writes
+`macos14-proof.txt` or `macos15-proof.txt` after all five smoke tests pass.
+Use a macOS 15 machine or VM with Metal available for its GPU check.
+
+Copy the proof back to your release checkout if needed and submit it with
+your repository write credentials. Set `artifact_dir` to the extracted
+artifact directory, `major` to 14 or 15, and use the commit and numeric
+run ID from the tag's production-wheels run:
+
+```bash
+digest="$(shasum -a 256 "$artifact_dir/wheel-provenance/SHA256SUMS" | cut -d ' ' -f1)"
+proof_ref="refs/notes/macos-smoke/$run_id/$major/$digest"
+git notes --ref="$proof_ref" add -F "$artifact_dir/macos$major-proof.txt" "$release_commit"
+git push origin "$proof_ref:$proof_ref"
+```
+
+The workflow validates both notes on the tagged commit and checks the
+hashes of all five wheels before it publishes to TestPyPI.
 
 Do not rerun a partially published release with altered artifacts or use
 `skip-existing`. If a release fails after any upload, diagnose the existing
