@@ -273,6 +273,7 @@ std::size_t scratch_pool_capacity(MTL::Device* device) {
 // ---------------------------------------------------------------------------
 
 struct Runtime::Impl {
+  std::atomic<bool> submitted_commands{false};
   MTL::Device* device = nullptr;        // owned; nullptr => CPU-only mode
   MTL::CommandQueue* queue = nullptr;   // owned
   MTL::Library* library = nullptr;     // owned
@@ -358,6 +359,11 @@ Runtime& Runtime::instance() {
 }
 
 bool Runtime::has_gpu() const { return impl_->device != nullptr; }
+
+bool Runtime::has_submitted_commands() const {
+  return impl_->submitted_commands.load(std::memory_order_relaxed);
+}
+
 MTL::Device* Runtime::device() const { return impl_->device; }
 MTL::CommandQueue* Runtime::queue() const { return impl_->queue; }
 
@@ -531,10 +537,14 @@ RunInfo Runtime::last_run() const { return t_last_run; }
 // ---------------------------------------------------------------------------
 
 struct CommandBatch::Impl {
+  explicit Impl(Runtime& runtime) : rt(runtime) {}
+
+  Runtime& rt;
   NS::AutoreleasePool* pool = nullptr;
   MTL::CommandBuffer* cmd = nullptr;      // retained for the batch lifetime
   MTL::ComputeCommandEncoder* enc = nullptr;  // pool-owned; null when closed
   bool committed = false;
+  bool waited = false;
 
   MTL::ComputeCommandEncoder* ensure_encoder() {
     if (committed)
@@ -562,7 +572,7 @@ void bind_common(MTL::ComputeCommandEncoder* enc,
 
 }  // namespace
 
-CommandBatch::CommandBatch(Runtime& rt) : impl_(std::make_unique<Impl>()) {
+CommandBatch::CommandBatch(Runtime& rt) : impl_(std::make_unique<Impl>(rt)) {
   if (!rt.has_gpu())
     throw Error(ErrorCode::internal,
                 "CommandBatch constructed in CPU-only mode");
@@ -582,6 +592,7 @@ CommandBatch::~CommandBatch() {
     impl_->enc->endEncoding();
     impl_->enc = nullptr;
   }
+  if (impl_->committed && !impl_->waited) impl_->cmd->waitUntilCompleted();
   if (impl_->cmd) impl_->cmd->release();
   if (impl_->pool) impl_->pool->release();
 }
@@ -617,17 +628,29 @@ void CommandBatch::break_encoder() {
   }
 }
 
-void CommandBatch::commit_and_wait() {
+void CommandBatch::commit() {
   if (impl_->committed)
     throw Error(ErrorCode::internal, "CommandBatch committed twice");
   break_encoder();
   impl_->committed = true;
   impl_->cmd->commit();
+  impl_->rt.impl_->submitted_commands.store(true, std::memory_order_relaxed);
+}
+
+void CommandBatch::wait() {
+  if (!impl_->committed)
+    throw Error(ErrorCode::internal, "waiting on an uncommitted CommandBatch");
   impl_->cmd->waitUntilCompleted();
+  impl_->waited = true;
   if (impl_->cmd->status() == MTL::CommandBufferStatusError ||
       impl_->cmd->error())
     throw Error(ErrorCode::internal,
                 "command buffer failed: " + ns_error_str(impl_->cmd->error()));
+}
+
+void CommandBatch::commit_and_wait() {
+  commit();
+  wait();
 }
 
 }  // namespace mg

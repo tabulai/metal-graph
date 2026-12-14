@@ -109,11 +109,6 @@ struct GpuGatherPlan {
   uint32_t off_zact = 0, n_zact = 0;
   uint32_t off_iso = 0, n_iso = 0;
   uint32_t n_active_dangling = 0;
-  // True when every positive out_weight_sum lies in [1e-12, 1e12], so the
-  // GPU can iterate contrib = rank / ows in place without overflowing or
-  // flushing normal ranks to zero. Outputs come from the raw-rank buffer
-  // written on audit boundaries, never from contrib * ows.
-  bool ows_safe_rescale = true;
 };
 
 // The tiles of cpu_gather_plan(Dir::in)'s huge rows, keyed by ORIGINAL
@@ -163,6 +158,9 @@ class Graph {
                              // canonical order)
   BufferPtr dangling_list;   // uint32 canonical ids with out_weight_sum == 0
   uint32_t n_dangling = 0;
+  // Every positive out_weight_sum is in [1e-12, 1e12]. This lets the GPU
+  // iterate contrib = rank / ows without overflow or premature underflow.
+  bool ows_safe_rescale = true;
 
   // Permutations (host vectors, USER <-> CANONICAL):
   //   canon_of_user[u] = c, user_of_canon[c] = u
