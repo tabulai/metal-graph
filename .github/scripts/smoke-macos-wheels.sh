@@ -5,7 +5,21 @@ artifact_dir="$(cd "${1:?path to the downloaded wheel artifact is required}" && 
 project_dir="$(cd "$(dirname "$0")/../.." && pwd)"
 test "$(uname -m)" = "arm64"
 os_version="$(sw_vers -productVersion)"
-[[ "$os_version" =~ ^14(\.[0-9]+){0,2}$ ]]
+major="${os_version%%.*}"
+case "$major" in
+  14)
+    mode=cpu
+    execution_env=(-u MG_REQUIRE_GPU -u MG_METALLIB MG_FORCE_CPU=1)
+    ;;
+  15)
+    mode=gpu
+    execution_env=(-u MG_FORCE_CPU -u MG_METALLIB MG_REQUIRE_GPU=1)
+    ;;
+  *)
+    printf '%s\n' 'The runtime smoke tests require macOS 14 or 15.' >&2
+    exit 1
+    ;;
+esac
 
 manifest="$artifact_dir/wheel-provenance/SHA256SUMS"
 (cd "$artifact_dir" && shasum -a 256 -c "$manifest")
@@ -24,14 +38,14 @@ for minor in 10 11 12 13 14; do
   proof_python="$proof_dir/$python_tag/bin/python"
   "$proof_python" -I --version
   env -u PYTHONPATH "$proof_python" -I -m pip install --only-binary=:all: "${wheels[0]}"
-  env -u PYTHONPATH -u MG_REQUIRE_GPU -u MG_METALLIB MG_FORCE_CPU=1 \
+  env -u PYTHONPATH "${execution_env[@]}" \
     "$proof_python" -I "$project_dir/tests/wheel_smoke.py" \
-    --expect cpu --project-root "$project_dir" --require-macos-major 14
+    --expect "$mode" --project-root "$project_dir" --require-macos-major "$major"
   env -u PYTHONPATH "$proof_python" -I -m pip check
 done
 
 {
-  printf '%s\n' 'metal-graph Sonoma wheel smoke' "macOS=$os_version" 'arch=arm64'
+  printf '%s\n' 'metal-graph macOS wheel smoke' "macOS=$os_version" 'arch=arm64' "mode=$mode"
   cat "$manifest"
-} > "$artifact_dir/sonoma-proof.txt"
-printf 'Sonoma smoke tests passed: %s\n' "$artifact_dir/sonoma-proof.txt"
+} > "$artifact_dir/macos$major-proof.txt"
+printf 'macOS %s smoke tests passed: %s\n' "$major" "$artifact_dir/macos$major-proof.txt"

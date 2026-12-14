@@ -1,6 +1,6 @@
 # metal-graph CI (plan section 9).
 #
-# Hosted macos-15 arm64 runners provide Metal. Performance is meaningless
+# Hosted macos-26 arm64 runners provide Metal. Performance is meaningless
 # there, so CI is build, correctness, ABI, and packaging only. The optional
 # perf job stays manual until a labeled physical runner is provisioned.
 name: ci
@@ -53,7 +53,7 @@ jobs:
 
   sanitizers:
     name: native sanitizers (CPU path)
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -101,7 +101,7 @@ jobs:
 
   build-and-test:
     name: CPython 3.10–3.14 source tests (GPU required)
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
     # Run all interpreters on one host to avoid acquiring five scarce
     # Apple Silicon runners for the same source checks.
