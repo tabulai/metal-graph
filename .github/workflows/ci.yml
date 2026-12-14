@@ -51,10 +51,12 @@ jobs:
           python -c "import igraph, rustworkx"
           python -m pytest tests/test_bench_report.py -q
 
-  sanitizers:
-    name: native sanitizers (CPU path)
+  build-and-test:
+    name: Native sanitizers and CPython 3.10–3.14 GPU source tests
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 60
+    # Reuse one Mac for native checks and all five interpreters so each
+    # workflow makes only one hosted Mac runner request.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -101,20 +103,6 @@ jobs:
           test -f build/install-check/include/mg_version.h
           printf '#include "mg.h"\nconst char *v = MG_VERSION_STRING;\n' |
             cc -x c -fsyntax-only -Ibuild/install-check/include -
-
-  build-and-test:
-    name: CPython 3.10–3.14 source tests (GPU required)
-    runs-on: macos-26
-    timeout-minutes: 60
-    # Run all interpreters on one host to avoid acquiring five scarce
-    # Apple Silicon runners for the same source checks.
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install the Xcode Metal toolchain
-        run: xcodebuild -downloadComponent MetalToolchain
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:

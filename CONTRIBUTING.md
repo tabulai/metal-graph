@@ -58,10 +58,10 @@ Mach-O and macOS 14 minimum, Apple-only dynamic dependencies, code signature,
 and the complete embedded Metal kernel library. A GitHub-hosted macOS 26
 Apple Silicon runner builds the macOS 14-targeted wheels. cibuildwheel
 installs each wheel outside the checkout with `PYTHONPATH` unset, runs strict
-Twine and `pip check`, and exercises the forced-CPU path. A separate macOS 26
-job validates forced-GPU execution with those same wheels. For a release
-tag, a maintainer verifies the artifact hashes and tests all five wheels in
-forced-CPU mode on macOS 14 and forced-GPU mode on macOS 15.
+Twine and `pip check`, and exercises the CPU and GPU paths in separate
+processes on that runner. For a release tag, a maintainer verifies the
+artifact hashes and tests all five wheels in forced-CPU mode on macOS 14
+and forced-GPU mode on macOS 15.
 
 ## Releasing
 
@@ -76,8 +76,8 @@ workflow then:
 
 1. runs lint, native sanitizers, and the complete CPU/GPU correctness suite
    against the exact tagged commit;
-2. builds, validates, and CPU-smoke-tests all five macOS 14-targeted wheels
-   on macOS 26 Apple Silicon;
+2. builds, validates, and smoke-tests all five macOS 14-targeted wheels
+   through the CPU and GPU paths on macOS 26 Apple Silicon;
 3. installs the same five wheels on macOS 14 Apple Silicon for CPU smoke
    tests and on macOS 15 Apple Silicon for GPU smoke tests;
 4. publishes those same artifacts to TestPyPI only after all correctness and
