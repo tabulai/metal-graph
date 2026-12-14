@@ -55,13 +55,13 @@ scikit-build-core versions that actually built it.
 Every wheel is inspected as a standalone artifact. The release gate verifies
 its metadata and RECORD hashes, bundled licenses, embedded README, arm64
 Mach-O and macOS 14 minimum, Apple-only dynamic dependencies, code signature,
-and the complete embedded Metal kernel library. cibuildwheel then installs
-each wheel outside the checkout with `PYTHONPATH` unset, runs strict Twine and
-`pip check`, and exercises the forced-CPU path on an arm64 machine actually
-running macOS 14. GitHub's Sonoma runner does not expose a Metal device, so a
-separate CPython 3.10–3.14 matrix installs those same wheels on macOS 15 Apple
-Silicon and requires the GPU path for every interpreter. Losing either runtime
-blocks a release rather than weakening the gate.
+and the complete embedded Metal kernel library. A GitHub-hosted macOS 15
+Apple Silicon runner builds the macOS 14-targeted wheels. cibuildwheel
+installs each wheel outside the checkout with `PYTHONPATH` unset, runs strict
+Twine and `pip check`, and exercises the forced-CPU path. A separate macOS 15
+matrix validates forced-GPU execution with those same wheels. For a release
+tag, a Sonoma arm64 runner verifies the artifact hashes and tests all five
+wheels in forced-CPU mode on macOS 14.
 
 ## Releasing
 
@@ -76,15 +76,24 @@ workflow then:
 
 1. runs lint, native sanitizers, and the complete CPU/GPU correctness suite
    against the exact tagged commit;
-2. builds, validates, and CPU-smoke-tests all five wheels on macOS 14 Apple
-   Silicon;
-3. installs every wheel on macOS 15 Apple Silicon and requires GPU execution;
+2. builds, validates, and CPU-smoke-tests all five macOS 14-targeted wheels
+   on macOS 15 Apple Silicon;
+3. installs the same five wheels on macOS 14 Apple Silicon for CPU smoke
+   tests and on macOS 15 Apple Silicon for GPU smoke tests;
 4. publishes those same artifacts to TestPyPI only after all correctness and
    wheel checks pass;
 5. installs the TestPyPI wheel and exercises CPU and forced-GPU
    operations;
 6. publishes to PyPI only after that smoke test succeeds; and
 7. repeats the installation and runtime checks from PyPI.
+
+For the Sonoma job, register a fresh runner in an isolated macOS 14 arm64 VM.
+Follow the repository's self-hosted runner setup and pass
+`--ephemeral --labels metal-graph-sonoma-RUN_ID` to `config.sh`, replacing
+`RUN_ID` with the numeric ID of the tag's production-wheels run. The VM
+needs network access to download CPython and dependencies. Use a disposable
+guest without host mounts or user credentials and save its runner logs
+before disposing of it after the job.
 
 Do not rerun a partially published release with altered artifacts or use
 `skip-existing`. If a release fails after any upload, diagnose the existing
