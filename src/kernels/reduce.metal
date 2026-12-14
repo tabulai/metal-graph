@@ -243,18 +243,20 @@ kernel void mg_pr_residual_partials_b(
     partials[ulong(tg_id) * MG_PPR_TILE + lane] = total;
 }
 
-// ONE threadgroup: finalize batched PPR dangling mass:
+// ONE threadgroup: finalize batched PPR dangling mass per active lane:
 //   * n_partials > 0 : sums partials4[0..n_partials)
 //   * n_partials == 0 && n_active > 0 : single-TG direct sum over active_list
-//   * plus any isolated seeds (MG_PPR_SEED_ISO_BIT) for each active lane.
+//   * has_iso: plus the lane's isolated-seed mass. mg_pr_seed_scatter_b just
+//     assigned every isolated seed w * ((1-a) + a*D_prev), so their total is
+//     that scale times the lane's isolated-seed weight sum (host fp64), the
+//     batched analogue of mg_pr_dangling_finalize's iso_p_sum term: O(1) per
+//     lane, independent of the tile's seed count, and tile-independent.
 kernel void mg_reduce_finalize_b(
     constant MGPprDangFinParams& p  [[buffer(0)]],
     device const float4* partials4  [[buffer(1)]],
     device const uint* active_list  [[buffer(2)]],
-    device const uint* seed_vertex  [[buffer(3)]],
-    device const uint* seed_lane    [[buffer(4)]],
-    device const float4* buf4_b     [[buffer(5)]],
-    device float* dst               [[buffer(6)]],
+    device const float4* buf4_b     [[buffer(3)]],
+    device float* scalars_b         [[buffer(4)]],
     uint tid        [[thread_index_in_threadgroup]],
     uint tg_size    [[threads_per_threadgroup]],
     ushort sg_in_tg [[simdgroup_index_in_threadgroup]],
@@ -281,13 +283,11 @@ kernel void mg_reduce_finalize_b(
                                         sgs_per_tg);
   if (sg_in_tg == 0u && lane < MG_PPR_TILE) {
     if (((p.active_mask >> lane) & 1u) != 0u) {
-      device const float* buf_b = (device const float*)buf4_b;
-      for (uint j = 0u; j < p.seed_total; ++j) {
-        const uint raw = seed_lane[j];
-        if ((raw & MG_PPR_SEED_ISO_BIT) != 0u && (raw & 0xFFu) == lane)
-          total += buf_b[ulong(seed_vertex[j]) * MG_PPR_TILE + lane];
+      if (p.has_iso != 0u) {
+        const float s = p.one_minus_alpha + p.alpha * scalars_b[lane];
+        total += s * scalars_b[MG_PPR_TILE + lane];
       }
-      dst[lane] = total;
+      scalars_b[lane] = total;
     }
   }
 }

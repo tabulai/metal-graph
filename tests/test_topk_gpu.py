@@ -69,10 +69,11 @@ def test_gpu_select_bit_identical_random(gpu_exec, k):
     np.testing.assert_array_equal(sc_g, sc_c)
 
 
-def test_gpu_select_tie_flood_falls_back_correctly(gpu_exec):
+def test_gpu_select_tie_flood_uses_strict_tie_fill(gpu_exec):
     # Bidirectional megastar: every non-seed spoke ties exactly => the
-    # >=-threshold class exceeds cap and the lane must take the in-place
-    # CPU-oracle fallback — output still bit-identical.
+    # >=-threshold class exceeds cap, so the lane compacts only the strictly
+    # greater scores and the host fills the tie tail in ascending user order
+    # — output still bit-identical to the CPU oracle.
     n = 40_000
     spokes = np.arange(1, n + 1, dtype=np.uint32)
     hub = np.zeros(n, np.uint32)

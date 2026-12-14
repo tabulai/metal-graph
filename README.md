@@ -376,6 +376,28 @@ remains unchanged. The C API exposes the same status through
 [C example](https://github.com/tabulai/metal-graph/blob/main/CONTRIBUTING.md#c-abi).
 Forced GPU mode raises an error if no device is available.
 
+### GPU memory
+
+GPU PageRank, personalized PageRank, `ppr_topk`, HITS and WCC return their
+scratch buffers to a bounded, process-wide pool, so repeat calls skip buffer
+allocation and first-touch page faults. Cached buffers are purgeable: macOS
+can reclaim them under memory pressure, and a reclaimed buffer is dropped
+rather than reused. To release the cached buffers at once, for example
+after a large job:
+
+```python
+released = mg.empty_cache()  # bytes released; 0 in CPU-only mode
+```
+
+The pool stays enabled and refills as later GPU calls finish; buffers in use
+by calls on other threads are not affected. It holds at most
+`MG_SCRATCH_POOL_MB` MiB, read once when the runtime initializes; the
+default is the smaller of 1 GiB and one eighth of the GPU's recommended
+working set, and `0` (or a negative value) disables pooling. If Metal cannot
+allocate a buffer, metal-graph empties the pool and retries once before
+raising an out-of-memory error. The C API provides the same call as
+`mg_empty_cache(uint64_t* out_released_bytes)`.
+
 <details>
 <summary>Advanced environment settings</summary>
 
@@ -386,7 +408,7 @@ shallow traversals responsive while reducing host round-trips on deep graphs.
 |---|---|---|
 | `MG_E_GPU_MIN` | unset (per-op defaults) | auto-planner GPU threshold (stored edges); when set, applies to every operation |
 | `MG_E_GPU_MIN_<OP>` | `PAGERANK`/`HITS`/`PPR`/`BFS`/`WCC` 1000000; `KHOP` never | per-operation threshold; takes precedence over `MG_E_GPU_MIN`; lowering numeric-operation thresholds opts into fp32 GPU arithmetic |
-| `MG_PR_AUDIT_INTERVAL` | 5 | iterations per GPU command batch / fp64 audit |
+| `MG_PR_AUDIT_INTERVAL` | 5 | PageRank/PPR iterations per GPU command batch / convergence audit |
 | `MG_HITS_AUDIT_INTERVAL` | 5 | HITS iterations per GPU command batch / fp64 audit |
 | `MG_BFS_LEVELS_PER_BATCH` | adaptive 8,8,16,32,64… | BFS levels per command buffer; an integer pins a fixed size (clamped 1–256) |
 | `MG_BFS_SPARSE_MAX_VERTICES` | 8192 if the fallback is the GPU, else 1024 | auto/CPU BFS latency-path vertex cap (0 disables) |
@@ -401,8 +423,9 @@ shallow traversals responsive while reducing host round-trips on deep graphs.
 | `MG_REQUIRE_GPU` | 0 | hard-fail when no Metal device |
 | `MG_FORCE_CPU` | 0 | disable the GPU entirely |
 | `MG_THREADS` | all cores | CPU-path thread count (the caller plus persistent pool workers; values above 257 use 256 workers) |
+| `MG_SCRATCH_POOL_MB` | 1/8 of the GPU's recommended working set, at most 1024 | capacity of the GPU scratch-buffer pool in MiB (see GPU memory), read once at startup; 0 or a negative value disables pooling; a value that is not an integer keeps the default |
 | `MG_METALLIB` | embedded | override path to a .metallib (dev loop) |
-| `MG_DEBUG_POISON_SCRATCH` | 0 | debug: fill uninitialized GPU scratch buffers with 0xFF bytes (NaN) so reads of unwritten elements surface |
+| `MG_DEBUG_POISON_SCRATCH` | 0 | debug: fill uninitialized GPU scratch buffers with 0xFF bytes (NaN) so reads of unwritten elements surface; bypasses the scratch pool |
 
 </details>
 
@@ -455,10 +478,17 @@ for details.
 <details>
 <summary>Exact PageRank convergence behavior</summary>
 
-Convergence is `L1(r_new - r_old) < V * tol`, audited in fp64 every
-`MG_PR_AUDIT_INTERVAL` iterations. Iteration counts therefore land on audit
-boundaries. Batched PPR queries converge independently and freeze at those
-boundaries. Top-k ties are resolved by ascending user index.
+Convergence is `L1(r_new - r_old) < V * tol`, audited every
+`MG_PR_AUDIT_INTERVAL` iterations: in fp64 on the CPU path, and on the GPU
+as fp32 per-block partial sums that are added in fp64. Iteration counts
+therefore land on audit boundaries. Batched PPR queries converge
+independently and freeze at those boundaries. Top-k ties are resolved by
+ascending user index. Exactly tied ranks are not perturbed by the vertices'
+out-degrees on either path: for example the leaves of a hub, or all
+vertices without in-edges, get bit-identical ranks. On the GPU, vertices
+whose in-edges come from the same sources but in a different stored edge
+order can still differ in the last bit, because float32 sums depend on
+summation order.
 
 </details>
 
@@ -493,8 +523,14 @@ test.
 - Batched GPU PPR keeps the CSR plus an eight-query tile in memory. The
   dominant tile state uses roughly 100 bytes per vertex. Oversized workloads
   raise a descriptive working-set error; `mode="cpu"` avoids that GPU limit.
+  Above roughly 11 million vertices the tile state no longer fits the
+  default 1 GiB scratch pool, so part of it is allocated afresh on every
+  call; a larger `MG_SCRATCH_POOL_MB` keeps it cached.
 - GPU top-k selection uses its bit-identical CPU fallback for tiny graphs
-  (`V < 4096`), `k >= V`, `k > 4096`, and degenerate tie floods.
+  (`V < 4096`), `k >= V`, and `k > 4096`. When a large group of exactly
+  tied scores straddles the k-th place, the GPU selects the strictly
+  greater scores and the host fills the remaining slots in ascending user
+  index order, scanning up to all vertices.
 - Typed and temporal `k_hop` filters are reserved for a future release;
   `edge_types=` and `time_range=` currently raise `NotImplementedError`.
 

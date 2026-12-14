@@ -1,6 +1,7 @@
 // smoke.c — C-ABI smoke test. Uses include/mg.h ONLY. HITS convergence is
-// checked on forced CPU and on GPU when available; MG_REQUIRE_GPU=1 makes
-// missing GPU support a failure. Also runs under MG_FORCE_CPU=1.
+// checked on forced CPU and on GPU when available, followed by
+// mg_empty_cache; MG_REQUIRE_GPU=1 makes missing GPU support a failure.
+// Also runs under MG_FORCE_CPU=1.
 // SPDX-License-Identifier: Apache-2.0
 #include <math.h>
 #include <stdint.h>
@@ -36,7 +37,8 @@ static void check_convergence(int expected_converged,
   }
 }
 
-static void check_hits_convergence(mg_exec_mode mode) {
+/* Returns 0 when forced GPU mode found no Metal device, else 1. */
+static int check_hits_convergence(mg_exec_mode mode) {
   const uint32_t src = 0, dst = 1;
   mg_graph* graph = NULL;
   float hubs[2], authorities[2];
@@ -53,7 +55,7 @@ static void check_hits_convergence(mg_exec_mode mode) {
           "forced GPU convergence tests require a Metal device");
     mg_graph_destroy(graph);
     check(mg_set_execution(MG_EXEC_AUTO) == MG_OK, "restore auto after no GPU");
-    return;
+    return 0;
   }
   check(status == MG_OK, "HITS max_iter still returns scores with MG_OK");
   check(iterations == 1, "HITS exhausted one-iteration budget");
@@ -142,6 +144,31 @@ static void check_hits_convergence(mg_exec_mode mode) {
     }
   }
   check(mg_set_execution(MG_EXEC_AUTO) == MG_OK, "restore auto after HITS");
+  return 1;
+}
+
+/* 1 when the variable is unset, empty, or equal to `off` (if given). */
+static int env_off(const char* name, const char* off) {
+  const char* v = getenv(name);
+  return !v || !*v || (off && strcmp(v, off) == 0);
+}
+
+/* mg_empty_cache after forced-GPU HITS (gpu_ran: a device was found). */
+static void check_empty_cache(int gpu_ran) {
+  /* Under the default pool settings that run left its scratch cached. */
+  const int pool_default = env_off("MG_SCRATCH_POOL_MB", NULL) &&
+                           env_off("MG_DEBUG_POISON_SCRATCH", "0");
+  uint64_t released = UINT64_MAX;
+  check(mg_empty_cache(&released) == MG_OK, "empty_cache");
+  if (!gpu_ran)
+    check(released == 0, "empty_cache without a GPU releases nothing");
+  else if (pool_default)
+    check(released > 0 && released != UINT64_MAX,
+          "empty_cache releases cached GPU scratch");
+  check(mg_empty_cache(NULL) == MG_OK, "empty_cache accepts NULL");
+  released = UINT64_MAX;
+  check(mg_empty_cache(&released) == MG_OK, "repeated empty_cache");
+  check(released == 0, "empty_cache leaves the pool empty");
 }
 
 int main(void) {
@@ -150,7 +177,7 @@ int main(void) {
   check(mg_set_execution(MG_EXEC_AUTO) == MG_OK, "set_execution(auto)");
   check_convergence(-1, MG_STOP_NOT_APPLICABLE, NAN);
   check_hits_convergence(MG_EXEC_CPU);
-  check_hits_convergence(MG_EXEC_GPU);
+  check_empty_cache(check_hits_convergence(MG_EXEC_GPU));
   check(setenv("MG_HITS_AUDIT_INTERVAL", "5", 1) == 0, "restore HITS audit");
 
   /* Oversized edge counts must fail before the core reads edge pointers. */

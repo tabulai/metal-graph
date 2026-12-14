@@ -1,8 +1,9 @@
 # metal_graph — Metal-native graph analytics for Apple Silicon (v0.1).
 #
 # Public API per README: Graph.from_edges, pagerank, hits, ppr_topk, bfs,
-# k_hop, experimental.wcc, set_execution, last_run_info. All inputs and
-# outputs use dense USER indices (0..V-1); external-ID mapping lives here.
+# k_hop, experimental.wcc, set_execution, last_run_info, empty_cache. All
+# inputs and outputs use dense USER indices (0..V-1); external-ID mapping
+# lives here.
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
@@ -31,6 +32,7 @@ __all__ = [
     "set_execution",
     "last_run_info",
     "has_gpu",
+    "empty_cache",
     "experimental",
     "__version__",
 ]
@@ -393,6 +395,26 @@ def has_gpu():
     """True when a Metal device is available (and not hidden by
     MG_FORCE_CPU=1)."""
     return _core.has_gpu()
+
+
+def empty_cache():
+    """Release the cached GPU scratch buffers; return the bytes released.
+
+    GPU algorithms return their scratch buffers to a bounded, process-wide
+    pool so that repeat calls skip buffer allocation and first-touch page
+    faults. Its capacity is ``MG_SCRATCH_POOL_MB`` MiB (read once, when the
+    runtime initializes; ``0`` disables the pool) and defaults to the
+    smaller of 1 GiB and one eighth of the GPU's recommended working set.
+    Cached buffers are marked purgeable, so macOS can reclaim them under
+    memory pressure; call this to release them immediately, for example
+    after a large job. The pool stays enabled and refills as later GPU
+    calls finish. Buffers in use by calls running on other threads are not
+    affected.
+
+    Returns the total size of the released buffers (buffers macOS already
+    reclaimed count at their full size), or 0 in CPU-only mode.
+    """
+    return _core.empty_cache()
 
 
 from . import experimental  # noqa: E402  (needs _core imported above)

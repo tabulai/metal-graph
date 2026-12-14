@@ -27,14 +27,16 @@ constexpr std::size_t kMinThreadedGatherItems = 2;
 // -ffp-contract=on, `acc += x * w` may or may not become one fused
 // multiply-add depending on how the loop is unrolled (tile and row loops
 // differed), and the bounded-reach PPR path must reproduce these bits.
+// No software prefetch here: these loops run once per row inside per-query
+// workers (cpu::ppr) or the threaded row plan (cpu::hits), and a per-edge
+// prefetch more than doubled the instructions per edge, making dense CPU
+// ppr_topk up to ~30% and CPU HITS ~10% slower on skewed graphs (M1 Ultra)
+// with no gain even on a cache-missing uniform graph.
 inline double row_sum_unweighted(const uint32_t* col, const double* x,
                                  uint32_t lo, uint32_t hi) {
 #pragma clang fp contract(off)
   double acc = 0.0;
-  for (uint32_t k = lo; k < hi; ++k) {
-    if (k + 16 < hi) __builtin_prefetch(x + col[k + 16], 0, 1);
-    acc += x[col[k]];
-  }
+  for (uint32_t k = lo; k < hi; ++k) acc += x[col[k]];
   return acc;
 }
 
@@ -42,10 +44,8 @@ inline double row_sum_weighted(const uint32_t* col, const float* w,
                                const double* x, uint32_t lo, uint32_t hi) {
 #pragma clang fp contract(off)
   double acc = 0.0;
-  for (uint32_t k = lo; k < hi; ++k) {
-    if (k + 16 < hi) __builtin_prefetch(x + col[k + 16], 0, 1);
+  for (uint32_t k = lo; k < hi; ++k)
     acc += x[col[k]] * static_cast<double>(w[k]);
-  }
   return acc;
 }
 

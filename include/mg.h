@@ -83,6 +83,14 @@ MG_API mg_status mg_last_run_convergence(int* out_converged,
                                         mg_stop_reason* out_stop_reason,
                                         double* out_final_delta_l1);
 
+/* Release every GPU scratch buffer cached for reuse by later GPU calls (the
+ * process-wide pool sized by MG_SCRATCH_POOL_MB) and store their total size
+ * in bytes in *out_released_bytes. out_released_bytes may be NULL; it is set
+ * to 0 when the call fails. The pool stays enabled and refills as later GPU
+ * calls release their scratch. Buffers in use by concurrent calls are not
+ * affected. CPU-only mode (or a disabled pool) returns MG_OK and 0 bytes. */
+MG_API mg_status mg_empty_cache(uint64_t* out_released_bytes);
+
 /* Build an immutable snapshot from COO. weights may be NULL (unweighted).
  * Duplicate edges and self-loops are kept; non-finite/negative weights
  * rejected. */

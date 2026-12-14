@@ -56,11 +56,19 @@ SpmvEngine::SpmvEngine(Runtime& rt, bool weighted, bool uniform_p,
     prepare_ = rt.pipeline("mg_pr_prepare");
     gather_fused_ = rt.pipeline("mg_pr_gather_fused", weighted, uniform_p);
     tiled_finalize_ = rt.pipeline("mg_pr_tiled_finalize", false, uniform_p);
+    gather_fused_raw_ =
+        rt.pipeline("mg_pr_gather_fused", weighted, uniform_p, true);
+    tiled_finalize_raw_ =
+        rt.pipeline("mg_pr_tiled_finalize", false, uniform_p, true);
     sgs_per_tg_ = sgs_per_tg_of(rt, gather_fused_);
   } else {
     prepare_b_ = rt.pipeline("mg_pr_prepare_b");
     gather_fused_b_ = rt.pipeline("mg_pr_gather_fused_b", weighted);
     tiled_finalize_b_ = rt.pipeline("mg_pr_tiled_finalize_b");
+    gather_fused_b_raw_ =
+        rt.pipeline("mg_pr_gather_fused_b", weighted, false, true);
+    tiled_finalize_b_raw_ =
+        rt.pipeline("mg_pr_tiled_finalize_b", false, false, true);
     seed_scatter_b_ = rt.pipeline("mg_pr_seed_scatter_b");
     sgs_per_tg_b_ = sgs_per_tg_of(rt, gather_fused_b_);
   }
@@ -82,7 +90,7 @@ void SpmvEngine::encode_iteration(CommandBatch& cb, const Orientation& in_o,
                                   Buffer* out_buf, Buffer* iter_scalars,
                                   Buffer* pvec, Buffer* out_weight_sum,
                                   Buffer* weights, bool rescale_ows,
-                                  bool include_iso) {
+                                  Buffer* raw_out, bool include_iso) {
   Buffer* gather_in = in_buf;
   if (!rescale_ows) {
     MGPrParams pp = base;
@@ -101,19 +109,21 @@ void SpmvEngine::encode_iteration(CommandBatch& cb, const Orientation& in_o,
   const uint32_t total_tgs =
       fill_bin_layout(fp, plan, sgs_per_tg_, include_iso);
   Buffer* partials = tile_scratch(plan, /*batched=*/false);
+  Buffer* raw = raw_out ? raw_out : rt_.dummy().get();
 
   if (total_tgs > 0) {
-    cb.dispatch(gather_fused_, &fp, sizeof(fp),
+    cb.dispatch(raw_out ? gather_fused_raw_ : gather_fused_, &fp, sizeof(fp),
                 {plan.vertices.get(), plan.tile_owner.get(),
                  plan.tile_first_edge.get(), in_o.row_offsets.get(),
                  in_o.col_indices.get(), gather_in, out_buf, out_weight_sum,
-                 iter_scalars, pvec, weights, partials},
+                 iter_scalars, pvec, weights, partials, raw},
                 total_tgs, MG_TG_SIZE);
   }
   if (plan.n_tiled > 0) {
-    cb.dispatch(tiled_finalize_, &fp, sizeof(fp),
+    cb.dispatch(raw_out ? tiled_finalize_raw_ : tiled_finalize_, &fp,
+                sizeof(fp),
                 {plan.vertices.get(), plan.tiled_tile_off.get(), partials,
-                 out_buf, out_weight_sum, iter_scalars, pvec},
+                 out_buf, out_weight_sum, iter_scalars, pvec, raw},
                 ceil_div_u32(plan.n_tiled, sgs_per_tg_), MG_TG_SIZE);
   }
 }
@@ -136,13 +146,13 @@ void SpmvEngine::encode_prepared_gather(
                 {plan.vertices.get(), plan.tile_owner.get(),
                  plan.tile_first_edge.get(), orientation.row_offsets.get(),
                  orientation.col_indices.get(), input, output, dummy, dummy,
-                 dummy, weights, partials},
+                 dummy, weights, partials, dummy},
                 total_tgs, MG_TG_SIZE);
   }
   if (plan.n_tiled > 0) {
     cb.dispatch(tiled_finalize_, &fp, sizeof(fp),
                 {plan.vertices.get(), plan.tiled_tile_off.get(), partials,
-                 output, dummy, dummy, dummy},
+                 output, dummy, dummy, dummy, dummy},
                 ceil_div_u32(plan.n_tiled, sgs_per_tg_), MG_TG_SIZE);
   }
 }
@@ -153,7 +163,8 @@ void SpmvEngine::encode_iteration_b(CommandBatch& cb, const Orientation& in_o,
                                     Buffer* out_buf_b, Buffer* iter_scalars_b,
                                     Buffer* out_weight_sum, Buffer* weights,
                                     Buffer* seed_vertex, Buffer* seed_lane,
-                                    Buffer* seed_weight, bool rescale_ows) {
+                                    Buffer* seed_weight, bool rescale_ows,
+                                    Buffer* raw_out_b) {
   Buffer* gather_in = in_buf_b;
   if (!rescale_ows) {
     MGPprParams pp = base;
@@ -172,28 +183,32 @@ void SpmvEngine::encode_iteration_b(CommandBatch& cb, const Orientation& in_o,
   const uint32_t total_tgs =
       fill_bin_layout(fp, plan, sgs_per_tg_b_, /*include_iso=*/false);
   Buffer* partials = tile_scratch(plan, /*batched=*/true);
+  Buffer* raw = raw_out_b ? raw_out_b : rt_.dummy().get();
 
   if (total_tgs > 0) {
-    cb.dispatch(gather_fused_b_, &fp, sizeof(fp),
+    cb.dispatch(raw_out_b ? gather_fused_b_raw_ : gather_fused_b_, &fp,
+                sizeof(fp),
                 {plan.vertices.get(), plan.tile_owner.get(),
                  plan.tile_first_edge.get(), in_o.row_offsets.get(),
                  in_o.col_indices.get(), gather_in, out_buf_b, in_buf_b,
-                 out_weight_sum, weights, partials},
+                 out_weight_sum, weights, partials, raw},
                 total_tgs, MG_TG_SIZE);
   }
   if (plan.n_tiled > 0) {
-    cb.dispatch(tiled_finalize_b_, &fp, sizeof(fp),
+    cb.dispatch(raw_out_b ? tiled_finalize_b_raw_ : tiled_finalize_b_, &fp,
+                sizeof(fp),
                 {plan.vertices.get(), plan.tiled_tile_off.get(), partials,
-                 out_buf_b, in_buf_b, out_weight_sum},
+                 out_buf_b, in_buf_b, out_weight_sum, raw},
                 ceil_div_u32(plan.n_tiled, sgs_per_tg_b_), MG_TG_SIZE);
   }
   if (base.seed_total > 0) {
     MGPprParams sp = base;
     sp.count = base.seed_total;
-    sp.pad0 = rescale_ows ? MG_PR_FLAG_RESCALE_OWS : 0u;
+    sp.pad0 = (rescale_ows ? MG_PR_FLAG_RESCALE_OWS : 0u) |
+              (raw_out_b ? MG_PR_FLAG_STORE_RAW : 0u);
     cb.dispatch(seed_scatter_b_, &sp, sizeof(sp),
                 {seed_vertex, seed_lane, seed_weight, iter_scalars_b,
-                 out_weight_sum, out_buf_b, in_buf_b},
+                 out_weight_sum, out_buf_b, in_buf_b, raw},
                 tg_count(base.seed_total), MG_TG_SIZE);
   }
 }

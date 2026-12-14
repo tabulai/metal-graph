@@ -140,6 +140,15 @@ mg_status mg_last_run_convergence(int* out_converged,
   });
 }
 
+mg_status mg_empty_cache(uint64_t* out_released_bytes) {
+  return wrap([&] {
+    if (out_released_bytes) *out_released_bytes = 0;
+    const std::size_t released = mg::Runtime::instance().empty_cache();
+    if (out_released_bytes)
+      *out_released_bytes = static_cast<uint64_t>(released);
+  });
+}
+
 mg_status mg_graph_create_from_coo(const uint32_t* src, const uint32_t* dst,
                                    const float* weights, uint64_t num_edges,
                                    uint32_t num_vertices, int directed,

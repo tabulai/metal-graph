@@ -7,11 +7,15 @@
 
 #include <dispatch/dispatch.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 #include <Foundation/Foundation.hpp>
 
@@ -60,38 +64,74 @@ class MetalBuffer final : public Buffer {
 // Bounded, thread-safe pool of shared-storage MTLBuffers backing
 // Runtime::alloc_scratch(). Reusing warm Metal buffers eliminates per-call
 // VM allocation and GPU/CPU first-touch page faults on iterative algorithms
-// (PageRank, PPR, HITS, WCC). Bypassed when MG_DEBUG_POISON_SCRATCH=1.
+// (PageRank, PPR, HITS, WCC). Not created when MG_DEBUG_POISON_SCRATCH=1 or
+// when MG_SCRATCH_POOL_MB disables it.
+//
+// Cached buffers are volatile (purgeable): scratch contents are unspecified
+// anyway, so macOS may reclaim them under memory pressure instead of the
+// pool pinning up to its capacity for the life of the process. acquire()
+// makes a buffer non-volatile before handing it out, and drops it instead
+// if the system already discarded its contents. free_list stays in release
+// order, so eviction from the front is least recently released first.
 struct ScratchPool {
   struct Entry {
-    MTL::Buffer* buf;
+    MTL::Buffer* buf;  // owned (+1); volatile while cached
     std::size_t bytes;
   };
-  std::mutex mtx;
-  std::vector<Entry> free_list;
+  mutable std::mutex mtx;
+  std::vector<Entry> free_list;  // oldest release first
   std::size_t cached_bytes = 0;
-  std::size_t max_cached_bytes = 0;
+  const std::size_t max_cached_bytes;
+  uint64_t hits = 0;
+  uint64_t misses = 0;
+  uint64_t purged = 0;
   bool closed = false;
 
   explicit ScratchPool(std::size_t cap) : max_cached_bytes(cap) {}
+  ~ScratchPool() { release_all_locked(); }  // last owner: no other thread
+  ScratchPool(const ScratchPool&) = delete;
+  ScratchPool& operator=(const ScratchPool&) = delete;
 
+  // Best fit: the smallest cached buffer of need..need + need/4 + 4 KiB
+  // bytes (the most recently released among equals), made non-volatile; or
+  // nullptr, and the caller allocates. actual_bytes receives its size.
   MTL::Buffer* acquire(std::size_t need, std::size_t& actual_bytes) {
     std::lock_guard<std::mutex> lk(mtx);
-    if (closed || free_list.empty()) return nullptr;
-    const std::size_t max_ok = need + (need >> 2) + 4096;
-    std::size_t best = free_list.size();
-    for (std::size_t i = 0; i < free_list.size(); ++i) {
-      const std::size_t sz = free_list[i].bytes;
-      if (sz >= need && sz <= max_ok) {
-        if (best == free_list.size() || sz < free_list[best].bytes) best = i;
+    if (closed) return nullptr;
+    const std::size_t slack = (need >> 2) + 4096;
+    const std::size_t max_ok =
+        need > std::numeric_limits<std::size_t>::max() - slack
+            ? std::numeric_limits<std::size_t>::max()
+            : need + slack;
+    for (;;) {
+      std::size_t best = free_list.size();
+      for (std::size_t i = 0; i < free_list.size(); ++i) {
+        const std::size_t sz = free_list[i].bytes;
+        if (sz >= need && sz <= max_ok &&
+            (best == free_list.size() || sz <= free_list[best].bytes))
+          best = i;
       }
+      if (best == free_list.size()) {
+        ++misses;
+        return nullptr;
+      }
+      const Entry e = free_list[best];
+      // Erase in place (lists are short): the remaining entries keep their
+      // release order for eviction.
+      free_list.erase(free_list.begin() + static_cast<std::ptrdiff_t>(best));
+      cached_bytes -= e.bytes;
+      if (e.buf->setPurgeableState(MTL::PurgeableStateNonVolatile) ==
+          MTL::PurgeableStateEmpty) {
+        // The system reclaimed this buffer while it was cached: never hand
+        // out discarded backing. Drop it and keep looking.
+        e.buf->release();
+        ++purged;
+        continue;
+      }
+      ++hits;
+      actual_bytes = e.bytes;
+      return e.buf;
     }
-    if (best == free_list.size()) return nullptr;
-    Entry e = free_list[best];
-    free_list[best] = free_list.back();
-    free_list.pop_back();
-    cached_bytes -= e.bytes;
-    actual_bytes = e.bytes;
-    return e.buf;
   }
 
   void release(MTL::Buffer* buf, std::size_t bytes) {
@@ -101,21 +141,64 @@ struct ScratchPool {
       return;
     }
     while (!free_list.empty() && cached_bytes + bytes > max_cached_bytes) {
-      Entry old = free_list.front();
+      const Entry old = free_list.front();  // least recently released
       free_list.erase(free_list.begin());
       cached_bytes -= old.bytes;
       old.buf->release();
     }
+    buf->setPurgeableState(MTL::PurgeableStateVolatile);
     free_list.push_back({buf, bytes});
     cached_bytes += bytes;
+  }
+
+  // Releases every cached buffer; returns their total nominal size. The
+  // pool stays open.
+  std::size_t trim() {
+    std::lock_guard<std::mutex> lk(mtx);
+    return release_all_locked();
   }
 
   void shutdown() {
     std::lock_guard<std::mutex> lk(mtx);
     closed = true;
+    release_all_locked();
+  }
+
+  ScratchPoolStats stats() const {
+    std::lock_guard<std::mutex> lk(mtx);
+    ScratchPoolStats s;
+    s.capacity_bytes = max_cached_bytes;
+    s.cached_bytes = cached_bytes;
+    s.entries = free_list.size();
+    s.hits = hits;
+    s.misses = misses;
+    s.purged = purged;
+    s.entry_bytes.reserve(free_list.size());
+    for (const Entry& e : free_list) {
+      s.entry_bytes.push_back(e.bytes);
+      const MTL::PurgeableState st =
+          e.buf->setPurgeableState(MTL::PurgeableStateKeepCurrent);  // query
+      if (st == MTL::PurgeableStateVolatile || st == MTL::PurgeableStateEmpty)
+        ++s.volatile_entries;
+    }
+    return s;
+  }
+
+  // Test hook: discard every cached buffer's contents, as the system may.
+  std::size_t debug_purge() {
+    std::lock_guard<std::mutex> lk(mtx);
+    for (const Entry& e : free_list)
+      e.buf->setPurgeableState(MTL::PurgeableStateEmpty);
+    return free_list.size();
+  }
+
+ private:
+  std::size_t release_all_locked() {
+    const std::size_t released = cached_bytes;
     for (const Entry& e : free_list) e.buf->release();
     free_list.clear();
     cached_bytes = 0;
+    return released;
   }
 };
 
@@ -154,6 +237,35 @@ class HeapBuffer final : public Buffer {
 
 thread_local RunInfo t_last_run;
 
+// Test hook state (Runtime::debug_fail_next_allocations): how many more
+// Metal buffer allocations on this thread fail as if out of memory.
+thread_local unsigned t_fail_allocations = 0;
+
+// Set-and-parsable integer env var -> true (negative clamps to 0).
+bool env_threshold(const char* name, uint64_t& out) {
+  const char* v = std::getenv(name);
+  if (!v || !*v) return false;
+  char* end = nullptr;
+  const long long r = std::strtoll(v, &end, 10);
+  if (!end || *end != '\0') return false;
+  out = r < 0 ? 0 : static_cast<uint64_t>(r);
+  return true;
+}
+
+// Scratch pool capacity in bytes: MG_SCRATCH_POOL_MB MiB when it is set to
+// an integer (0 or negative: no pool); otherwise, or when unparsable, 1/8 of
+// the device's recommended working set, at most 1 GiB.
+std::size_t scratch_pool_capacity(MTL::Device* device) {
+  constexpr std::size_t kMax = std::numeric_limits<std::size_t>::max();
+  uint64_t mib = 0;
+  if (env_threshold("MG_SCRATCH_POOL_MB", mib))
+    return mib > (kMax >> 20) ? kMax : static_cast<std::size_t>(mib) << 20;
+  const uint64_t budget = device->recommendedMaxWorkingSetSize();
+  return budget ? std::min<std::size_t>(static_cast<std::size_t>(budget / 8),
+                                        std::size_t{1024} << 20)
+                : (std::size_t{256} << 20);
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -165,11 +277,31 @@ struct Runtime::Impl {
   MTL::CommandQueue* queue = nullptr;   // owned
   MTL::Library* library = nullptr;     // owned
   BufferPtr dummy;
-  std::shared_ptr<ScratchPool> scratch_pool;
+  std::shared_ptr<ScratchPool> scratch_pool;  // null: no pool
   std::mutex pso_mutex;
   std::unordered_map<std::string, MTL::ComputePipelineState*> psos;
   std::atomic<int> mode{static_cast<int>(ExecMode::autom)};
   bool poison_scratch = false;  // MG_DEBUG_POISON_SCRATCH
+
+  // One shared-storage newBuffer attempt (nullptr on failure).
+  MTL::Buffer* try_new_shared_buffer(std::size_t n) {
+    if (t_fail_allocations > 0) {  // test hook: simulated out of memory
+      --t_fail_allocations;
+      return nullptr;
+    }
+    return device->newBuffer(n, MTL::ResourceStorageModeShared);
+  }
+
+  // Shared-storage newBuffer, retried once after emptying the scratch pool:
+  // the cached buffers may be what keeps a large allocation from fitting.
+  MTL::Buffer* new_shared_buffer(std::size_t n) {
+    MTL::Buffer* b = try_new_shared_buffer(n);
+    if (!b) {
+      if (scratch_pool) scratch_pool->trim();
+      b = try_new_shared_buffer(n);
+    }
+    return b;
+  }
 };
 
 Runtime::Runtime() : impl_(std::make_unique<Impl>()) {
@@ -182,12 +314,10 @@ Runtime::Runtime() : impl_(std::make_unique<Impl>()) {
       throw Error(ErrorCode::no_gpu,
                   "MG_REQUIRE_GPU=1 but no Metal device is available");
   } else {
-    const uint64_t budget = impl_->device->recommendedMaxWorkingSetSize();
-    const std::size_t pool_cap =
-        budget ? std::min<std::size_t>(static_cast<std::size_t>(budget / 8),
-                                       std::size_t{1024} << 20)
-               : (std::size_t{256} << 20);
-    impl_->scratch_pool = std::make_shared<ScratchPool>(pool_cap);
+    // Poisoned scratch is always freshly allocated, so it never pools.
+    const std::size_t pool_cap = scratch_pool_capacity(impl_->device);
+    if (pool_cap > 0 && !impl_->poison_scratch)
+      impl_->scratch_pool = std::make_shared<ScratchPool>(pool_cap);
     impl_->queue = impl_->device->newCommandQueue();
     if (!impl_->queue)
       throw Error(ErrorCode::internal, "failed to create MTLCommandQueue");
@@ -232,26 +362,28 @@ MTL::Device* Runtime::device() const { return impl_->device; }
 MTL::CommandQueue* Runtime::queue() const { return impl_->queue; }
 
 MTL::ComputePipelineState* Runtime::pipeline(const char* kernel_name,
-                                             bool weighted, bool uniform_p) {
+                                             bool weighted, bool uniform_p,
+                                             bool store_raw) {
   if (!impl_->device)
     throw Error(ErrorCode::internal,
                 std::string("pipeline '") + kernel_name +
                     "' requested in CPU-only mode");
   std::string key = std::string(kernel_name) + (weighted ? "|w1" : "|w0") +
-                    (uniform_p ? "u1" : "u0");
+                    (uniform_p ? "u1" : "u0") + (store_raw ? "r1" : "r0");
   {
     std::lock_guard<std::mutex> lk(impl_->pso_mutex);
     auto it = impl_->psos.find(key);
     if (it != impl_->psos.end()) return it->second;
   }
   Pool pool;
-  // Both constants are set every time; kernels that do not declare one
-  // simply ignore it (cache key still includes both flags).
+  // Every constant is set every time; kernels that do not declare one
+  // simply ignore it (cache key still includes every flag).
   MTL::FunctionConstantValues* fcv =
       MTL::FunctionConstantValues::alloc()->init();
-  bool w = weighted, u = uniform_p;
+  bool w = weighted, u = uniform_p, r = store_raw;
   fcv->setConstantValue(&w, MTL::DataTypeBool, NS::UInteger(MG_FC_WEIGHTED));
   fcv->setConstantValue(&u, MTL::DataTypeBool, NS::UInteger(MG_FC_UNIFORM_P));
+  fcv->setConstantValue(&r, MTL::DataTypeBool, NS::UInteger(MG_FC_STORE_RAW));
   NS::Error* err = nullptr;
   MTL::Function* fn = impl_->library->newFunction(
       NS::String::string(kernel_name, NS::UTF8StringEncoding), fcv, &err);
@@ -295,32 +427,24 @@ BufferPtr Runtime::make_buffer(std::size_t bytes, const char* label,
   // elements, which fresh, almost always zeroed pages would hide.
   const bool poison = !zero && impl_->poison_scratch;
   if (impl_->device) {
-    if (!zero && !poison && impl_->scratch_pool) {
+    const bool pooled = !zero && !poison && impl_->scratch_pool;
+    if (pooled) {
       std::size_t alloc_n = 0;
       if (MTL::Buffer* reused = impl_->scratch_pool->acquire(n, alloc_n)) {
         return std::make_shared<PooledMetalBuffer>(reused, n, alloc_n,
                                                    impl_->scratch_pool);
       }
-      Pool pool;
-      MTL::Buffer* b =
-          impl_->device->newBuffer(n, MTL::ResourceStorageModeShared);
-      if (!b)
-        throw Error(ErrorCode::out_of_memory,
-                    std::string("buffer allocation failed: ") +
-                        (label ? label : "(unlabeled)"));
-      if (label)
-        b->setLabel(NS::String::string(label, NS::UTF8StringEncoding));
-      return std::make_shared<PooledMetalBuffer>(b, n, n, impl_->scratch_pool);
     }
     Pool pool;
-    MTL::Buffer* b =
-        impl_->device->newBuffer(n, MTL::ResourceStorageModeShared);
+    MTL::Buffer* b = impl_->new_shared_buffer(n);
     if (!b)
       throw Error(ErrorCode::out_of_memory,
                   std::string("buffer allocation failed: ") +
                       (label ? label : "(unlabeled)"));
     if (label)
       b->setLabel(NS::String::string(label, NS::UTF8StringEncoding));
+    if (pooled)
+      return std::make_shared<PooledMetalBuffer>(b, n, n, impl_->scratch_pool);
     if (zero) std::memset(b->contents(), 0, n);  // alloc(): contractual
     if (poison) std::memset(b->contents(), 0xFF, n);
     return std::make_shared<MetalBuffer>(b, n);
@@ -335,6 +459,23 @@ BufferPtr Runtime::make_buffer(std::size_t bytes, const char* label,
 }
 
 BufferPtr Runtime::dummy() const { return impl_->dummy; }
+
+std::size_t Runtime::empty_cache() {
+  return impl_->scratch_pool ? impl_->scratch_pool->trim() : 0;
+}
+
+ScratchPoolStats Runtime::scratch_pool_stats() const {
+  return impl_->scratch_pool ? impl_->scratch_pool->stats()
+                             : ScratchPoolStats{};
+}
+
+std::size_t Runtime::debug_purge_scratch_pool() {
+  return impl_->scratch_pool ? impl_->scratch_pool->debug_purge() : 0;
+}
+
+void Runtime::debug_fail_next_allocations(unsigned n) {
+  t_fail_allocations = n;
+}
 
 void Runtime::set_mode(ExecMode m) {
   impl_->mode.store(static_cast<int>(m), std::memory_order_relaxed);
@@ -356,21 +497,6 @@ ExecPath Runtime::plan(uint64_t stored_edges, PlanOp op) const {
   return (has_gpu() && stored_edges >= e_gpu_min(op)) ? ExecPath::gpu
                                                       : ExecPath::cpu;
 }
-
-namespace {
-
-// Set-and-parsable integer env var -> true (negative clamps to 0).
-bool env_threshold(const char* name, uint64_t& out) {
-  const char* v = std::getenv(name);
-  if (!v || !*v) return false;
-  char* end = nullptr;
-  const long long r = std::strtoll(v, &end, 10);
-  if (!end || *end != '\0') return false;
-  out = r < 0 ? 0 : static_cast<uint64_t>(r);
-  return true;
-}
-
-}  // namespace
 
 uint64_t Runtime::e_gpu_min(PlanOp op) const {
   constexpr uint64_t kNever = std::numeric_limits<uint64_t>::max();

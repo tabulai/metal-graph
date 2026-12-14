@@ -11,14 +11,18 @@ using namespace metal;
 
 constant bool mg_weighted  [[function_constant(MG_FC_WEIGHTED)]];
 constant bool mg_uniform_p [[function_constant(MG_FC_UNIFORM_P)]];
+constant bool mg_store_raw [[function_constant(MG_FC_STORE_RAW)]];
 
 // ---------------------------------------------------------------------------
 // Single-query PageRank / HITS
 // ---------------------------------------------------------------------------
 
 // Write next iterate (either contrib = r/ows for ows>0, raw rank r, or raw
-// gather acc for HITS) to out_buf[v].
+// gather acc for HITS) to out_buf[v]. Audit-boundary iterations of the
+// rescaled iteration (pipelines specialized with MG_FC_STORE_RAW) also write
+// raw r to raw_out[v], which is what the caller emits (see mg_params.h).
 static inline void mg_pr_store_fused(device float* out_buf,
+                                     device float* raw_out,
                                      device const float* out_weight_sum,
                                      uint v, float acc,
                                      constant MGFusedPrParams& p,
@@ -31,6 +35,7 @@ static inline void mg_pr_store_fused(device float* out_buf,
   const float pv = mg_uniform_p ? p.p_uniform : pvec[v];
   const float r = p.one_minus_alpha * pv +
                   p.alpha * (acc + iter_scalars[MG_SCALAR_DANGLING] * pv);
+  if (mg_store_raw) raw_out[v] = r;
   if ((p.flags & MG_PR_FLAG_RESCALE_OWS) != 0u) {
     const float w = out_weight_sum[v];
     out_buf[v] = (w > 0.0f) ? (r / w) : r;
@@ -107,6 +112,7 @@ kernel void mg_pr_gather_fused(
     device const float* pvec           [[buffer(10)]],
     device const float* weights        [[buffer(11)]],
     device float* tile_partials        [[buffer(12)]],
+    device float* raw_out              [[buffer(13)]],
     uint tg_id        [[threadgroup_position_in_grid]],
     uint tid          [[thread_index_in_threadgroup]],
     uint tg_size      [[threads_per_threadgroup]],
@@ -173,7 +179,8 @@ kernel void mg_pr_gather_fused(
     const float tot = mg_tg_reduce_sum_tid0((a0 + a1) + (a2 + a3), scratch,
                                             sg_in_tg, lane, sgs_per_tg);
     if (tid == 0u)
-      mg_pr_store_fused(out_buf, out_weight_sum, v, tot, p, iter_scalars, pvec);
+      mg_pr_store_fused(out_buf, raw_out, out_weight_sum, v, tot, p,
+                        iter_scalars, pvec);
     return;
   }
   t -= p.n_tg;
@@ -205,7 +212,8 @@ kernel void mg_pr_gather_fused(
     }
     const float tot = simd_sum((a0 + a1) + (a2 + a3));
     if (lane == 0u)
-      mg_pr_store_fused(out_buf, out_weight_sum, v, tot, p, iter_scalars, pvec);
+      mg_pr_store_fused(out_buf, raw_out, out_weight_sum, v, tot, p,
+                        iter_scalars, pvec);
     return;
   }
   t -= p.sg32_tgs;
@@ -240,7 +248,8 @@ kernel void mg_pr_gather_fused(
     acc += simd_shuffle_down(acc, 2u);
     acc += simd_shuffle_down(acc, 1u);
     if (valid && sub_lane == 0u)
-      mg_pr_store_fused(out_buf, out_weight_sum, v, acc, p, iter_scalars, pvec);
+      mg_pr_store_fused(out_buf, raw_out, out_weight_sum, v, acc, p,
+                        iter_scalars, pvec);
     return;
   }
   t -= p.sg16_tgs;
@@ -266,7 +275,8 @@ kernel void mg_pr_gather_fused(
     acc += simd_shuffle_down(acc, 2u);
     acc += simd_shuffle_down(acc, 1u);
     if (valid && sub_lane == 0u)
-      mg_pr_store_fused(out_buf, out_weight_sum, v, acc, p, iter_scalars, pvec);
+      mg_pr_store_fused(out_buf, raw_out, out_weight_sum, v, acc, p,
+                        iter_scalars, pvec);
     return;
   }
   t -= p.sg8_tgs;
@@ -291,7 +301,8 @@ kernel void mg_pr_gather_fused(
     acc += simd_shuffle_down(acc, 2u);
     acc += simd_shuffle_down(acc, 1u);
     if (valid && sub_lane == 0u)
-      mg_pr_store_fused(out_buf, out_weight_sum, v, acc, p, iter_scalars, pvec);
+      mg_pr_store_fused(out_buf, raw_out, out_weight_sum, v, acc, p,
+                        iter_scalars, pvec);
     return;
   }
   t -= p.sg4_tgs;
@@ -307,14 +318,15 @@ kernel void mg_pr_gather_fused(
     } else {
       for (uint e = row_off[v]; e < end; ++e) acc += contrib[col_idx[e]];
     }
-    mg_pr_store_fused(out_buf, out_weight_sum, v, acc, p, iter_scalars, pvec);
+    mg_pr_store_fused(out_buf, raw_out, out_weight_sum, v, acc, p,
+                      iter_scalars, pvec);
     return;
   }
   t -= p.th_tgs;
   const uint i = t * tg_size + tid;
   if (i >= p.n_zero) return;
-  mg_pr_store_fused(out_buf, out_weight_sum, vertices[p.off_zero + i], 0.0f, p,
-                    iter_scalars, pvec);
+  mg_pr_store_fused(out_buf, raw_out, out_weight_sum, vertices[p.off_zero + i],
+                    0.0f, p, iter_scalars, pvec);
 }
 
 // One simdgroup per tiled vertex: sums tile partials in fixed stride order.
@@ -327,6 +339,7 @@ kernel void mg_pr_tiled_finalize(
     device const float* out_weight_sum [[buffer(5)]],
     device const float* iter_scalars   [[buffer(6)]],
     device const float* pvec           [[buffer(7)]],
+    device float* raw_out              [[buffer(8)]],
     uint tg_id        [[threadgroup_position_in_grid]],
     ushort sg_in_tg   [[simdgroup_index_in_threadgroup]],
     ushort sgs_per_tg [[simdgroups_per_threadgroup]],
@@ -340,7 +353,7 @@ kernel void mg_pr_tiled_finalize(
     acc += tile_partials[tl];
   acc = simd_sum(acc);
   if (lane == 0u)
-    mg_pr_store_fused(out_buf, out_weight_sum, vertices[gi], acc, p,
+    mg_pr_store_fused(out_buf, raw_out, out_weight_sum, vertices[gi], acc, p,
                       iter_scalars, pvec);
 }
 
@@ -350,8 +363,32 @@ kernel void mg_pr_tiled_finalize(
 // ---------------------------------------------------------------------------
 static_assert(MG_PPR_TILE == 8u, "a vertex's lanes are two float4s");
 
+// Raw rank of the active lanes (audit boundaries, MG_FC_STORE_RAW):
+// alpha * acc, before any seed teleport (added by mg_pr_seed_scatter_b).
+// Inactive lanes keep the raw rank of the boundary where they froze.
+static inline void mg_pr_store_raw_b_f4(device float4* raw4, ulong b2,
+                                        float4 lo, float4 hi,
+                                        constant MGFusedPprParams& p) {
+  const uint m = p.active_mask;
+  if ((m & 0x0Fu) == 0x0Fu) {
+    raw4[b2] = lo * p.alpha;
+  } else if ((m & 0x0Fu) != 0u) {
+    raw4[b2] = select(raw4[b2], lo * p.alpha,
+                      bool4((m & 1u) != 0u, (m & 2u) != 0u, (m & 4u) != 0u,
+                            (m & 8u) != 0u));
+  }
+  if ((m & 0xF0u) == 0xF0u) {
+    raw4[b2 + 1ul] = hi * p.alpha;
+  } else if ((m & 0xF0u) != 0u) {
+    raw4[b2 + 1ul] = select(raw4[b2 + 1ul], hi * p.alpha,
+                            bool4((m & 16u) != 0u, (m & 32u) != 0u,
+                                  (m & 64u) != 0u, (m & 128u) != 0u));
+  }
+}
+
 static inline void mg_pr_store_b_f4(device float4* out4,
                                     device const float4* cur4,
+                                    device float4* raw4,
                                     device const float* out_weight_sum, uint v,
                                     float4 lo, float4 hi,
                                     constant MGFusedPprParams& p) {
@@ -361,6 +398,7 @@ static inline void mg_pr_store_b_f4(device float4* out4,
     if (w > 0.0f) scale /= w;
   }
   const ulong b2 = ulong(v) * 2ul;
+  if (mg_store_raw) mg_pr_store_raw_b_f4(raw4, b2, lo, hi, p);
   if (p.active_mask == 0xFFu) {
     out4[b2] = lo * scale;
     out4[b2 + 1ul] = hi * scale;
@@ -404,13 +442,18 @@ kernel void mg_pr_prepare_b(
   contrib4_b[b2 + 1ul] = rank4_cur_b[b2 + 1ul] * inv;
 }
 
-// Tile init step 1: zero all of buf0 and isolated slots of buf1 (so non-seed
-// isolated vertices stay 0 in both ping-pong buffers without per-iter writes).
+// Tile init step 1: zero all of buf0 and isolated slots of buf1 and of raw4
+// (so non-seed isolated vertices stay 0 in all of them without
+// per-iteration writes). raw4 is the raw buffer on a call's first tile; on
+// later tiles, and without a raw buffer, the host binds buf1 again (later
+// tiles clear only the previous tile's isolated-seed raw slots, on the
+// host).
 kernel void mg_pr_tile_zero_b(
     constant MGPprParams& p     [[buffer(0)]],
     device float4* buf0_4       [[buffer(1)]],
     device float4* buf1_4       [[buffer(2)]],
     device const uint* vertices [[buffer(3)]],
+    device float4* raw4         [[buffer(4)]],
     uint gid [[thread_position_in_grid]]) {
   if (gid < p.count) {
     buf0_4[2ul * gid] = float4(0.0f);
@@ -420,6 +463,8 @@ kernel void mg_pr_tile_zero_b(
     const ulong v2 = ulong(vertices[p.pad1 + gid]) * 2ul;
     buf1_4[v2] = float4(0.0f);
     buf1_4[v2 + 1ul] = float4(0.0f);
+    raw4[v2] = float4(0.0f);
+    raw4[v2 + 1ul] = float4(0.0f);
   }
 }
 
@@ -446,7 +491,8 @@ kernel void mg_pr_seed_init_b(
 
 // Seed scatter: add teleport + dangling mass on active lanes; for isolated
 // seeds (skipped by gather), assign on active lanes and copy-through on
-// inactive lanes.
+// inactive lanes. pad0 carries the gather's MG_PR_FLAG_RESCALE_OWS and
+// MG_PR_FLAG_STORE_RAW; with the latter the unscaled add also goes to raw_b.
 kernel void mg_pr_seed_scatter_b(
     constant MGPprParams& p            [[buffer(0)]],
     device const uint* seed_vertex     [[buffer(1)]],
@@ -456,6 +502,7 @@ kernel void mg_pr_seed_scatter_b(
     device const float* out_weight_sum [[buffer(5)]],
     device float* out_b                [[buffer(6)]],
     device const float* cur_b          [[buffer(7)]],
+    device float* raw_b                [[buffer(8)]],
     uint gid [[thread_position_in_grid]]) {
   if (gid >= p.count) return;
   const uint raw = seed_lane[gid];
@@ -469,6 +516,13 @@ kernel void mg_pr_seed_scatter_b(
   }
   const float w = seed_weight[gid];
   float add = p.one_minus_alpha * w + p.alpha * iter_scalars_b[t] * w;
+  if ((p.pad0 & MG_PR_FLAG_STORE_RAW) != 0u) {
+    if (is_iso) {
+      raw_b[slot] = add;
+    } else {
+      raw_b[slot] += add;
+    }
+  }
   if (is_iso) {
     out_b[slot] = add;
   } else {
@@ -614,6 +668,7 @@ kernel void mg_pr_gather_fused_b(
     device const float* out_weight_sum [[buffer(9)]],
     device const float* weights        [[buffer(10)]],
     device float* tile_partials_b      [[buffer(11)]],
+    device float4* raw4_b              [[buffer(12)]],
     uint tg_id        [[threadgroup_position_in_grid]],
     uint tid          [[thread_index_in_threadgroup]],
     uint tg_size      [[threads_per_threadgroup]],
@@ -657,6 +712,7 @@ kernel void mg_pr_gather_fused_b(
           if (ow > 0.0f) scale /= ow;
         }
         ((device float*)out4_b)[slot] = s * scale;
+        if (mg_store_raw) ((device float*)raw4_b)[slot] = s * p.alpha;
       } else {
         ((device float*)out4_b)[slot] = ((device const float*)cur4_b)[slot];
       }
@@ -675,7 +731,7 @@ kernel void mg_pr_gather_fused_b(
     if (active_lo) lo = simd_sum(lo);
     if (active_hi) hi = simd_sum(hi);
     if (lane == 0u)
-      mg_pr_store_b_f4(out4_b, cur4_b, out_weight_sum, v, lo, hi, p);
+      mg_pr_store_b_f4(out4_b, cur4_b, raw4_b, out_weight_sum, v, lo, hi, p);
     return;
   }
   t -= p.sg32_tgs;
@@ -704,7 +760,7 @@ kernel void mg_pr_gather_fused_b(
       hi += simd_shuffle_down(hi, 1u);
     }
     if (valid && sub_lane == 0u)
-      mg_pr_store_b_f4(out4_b, cur4_b, out_weight_sum, v, lo, hi, p);
+      mg_pr_store_b_f4(out4_b, cur4_b, raw4_b, out_weight_sum, v, lo, hi, p);
     return;
   }
   t -= p.sg16_tgs;
@@ -731,7 +787,7 @@ kernel void mg_pr_gather_fused_b(
       hi += simd_shuffle_down(hi, 1u);
     }
     if (valid && sub_lane == 0u)
-      mg_pr_store_b_f4(out4_b, cur4_b, out_weight_sum, v, lo, hi, p);
+      mg_pr_store_b_f4(out4_b, cur4_b, raw4_b, out_weight_sum, v, lo, hi, p);
     return;
   }
   t -= p.sg8_tgs;
@@ -756,7 +812,7 @@ kernel void mg_pr_gather_fused_b(
       hi += simd_shuffle_down(hi, 1u);
     }
     if (valid && sub_lane == 0u)
-      mg_pr_store_b_f4(out4_b, cur4_b, out_weight_sum, v, lo, hi, p);
+      mg_pr_store_b_f4(out4_b, cur4_b, raw4_b, out_weight_sum, v, lo, hi, p);
     return;
   }
   t -= p.sg4_tgs;
@@ -767,14 +823,14 @@ kernel void mg_pr_gather_fused_b(
     float4 lo = float4(0.0f), hi = float4(0.0f);
     mg_gather_b_strided1(col_idx, contrib4_b, weights, row_off[v],
                          row_off[v + 1u], 1u, both, active_lo, lo, hi);
-    mg_pr_store_b_f4(out4_b, cur4_b, out_weight_sum, v, lo, hi, p);
+    mg_pr_store_b_f4(out4_b, cur4_b, raw4_b, out_weight_sum, v, lo, hi, p);
     return;
   }
   t -= p.th_tgs;
   const uint i = t * tg_size + tid;
   if (i >= p.n_zero) return;
   const uint v = vertices[p.off_zero + i];
-  mg_pr_store_b_f4(out4_b, cur4_b, out_weight_sum, v, float4(0.0f),
+  mg_pr_store_b_f4(out4_b, cur4_b, raw4_b, out_weight_sum, v, float4(0.0f),
                    float4(0.0f), p);
 }
 
@@ -787,6 +843,7 @@ kernel void mg_pr_tiled_finalize_b(
     device float4* out4_b              [[buffer(4)]],
     device const float4* cur4_b        [[buffer(5)]],
     device const float* out_weight_sum [[buffer(6)]],
+    device float4* raw4_b              [[buffer(7)]],
     uint tg_id        [[threadgroup_position_in_grid]],
     ushort sg_in_tg   [[simdgroup_index_in_threadgroup]],
     ushort sgs_per_tg [[simdgroups_per_threadgroup]],
@@ -806,5 +863,6 @@ kernel void mg_pr_tiled_finalize_b(
   if (active_lo) lo = simd_sum(lo);
   if (active_hi) hi = simd_sum(hi);
   if (lane == 0u)
-    mg_pr_store_b_f4(out4_b, cur4_b, out_weight_sum, vertices[gi], lo, hi, p);
+    mg_pr_store_b_f4(out4_b, cur4_b, raw4_b, out_weight_sum, vertices[gi], lo,
+                     hi, p);
 }

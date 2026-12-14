@@ -5,7 +5,14 @@
 //   * Convergence is evaluated ONLY at audit boundaries: after every
 //     audit_interval iterations (MG_PR_AUDIT_INTERVAL, default 5) and at
 //     max_iter. The returned count is the first boundary where
-//     L1(r_n - r_{n-1}) < V * tol (fp64 audit), else max_iter.
+//     L1(r_n - r_{n-1}) < V * tol, else max_iter. The CPU path audits in
+//     fp64; the GPU paths sum fp32 per-block partials and add those (at most
+//     ReduceEngine::kMaxBlocks of them) in fp64 on the host.
+//   * GPU rescaled iteration (mg_params.h): every iteration stores contrib =
+//     rank / ows, and the last one of each audit batch also writes the raw
+//     rank it computed to a raw buffer. Outputs come from that buffer: the
+//     gather's own rank values (exact ties stay exact), never a rebuilt
+//     fl(fl(r / ows) * ows).
 //   * ppr: per-lane counts freeze at the boundary where that lane
 //     converged; the function returns the MAX over all queries.
 //   * V == 0 returns 0 iterations.
@@ -31,8 +38,8 @@
 namespace mg {
 namespace {
 
-// Fixed audit chunk => chunk partials independent of MG_THREADS; the
-// sequential sum over chunk results makes the fp64 audit deterministic.
+// Fixed chunk => chunk partials independent of MG_THREADS; the sequential
+// sum over chunk results makes the fp64 list sums below deterministic.
 constexpr std::size_t kAuditChunk = std::size_t{1} << 16;
 
 int audit_interval_env() {
@@ -101,12 +108,12 @@ struct PrTeleport {
   double user_sum = 0.0;          // boundary::personalization_sum(user)
 };
 
-// GPU single-query PageRank. emit(buf, rescaled) receives the FINAL fp32
-// iterate (canonical order, length V) while device buffers are still alive;
-// when rescaled == true, non-dangling entries hold rank / out_weight_sum.
+// GPU single-query PageRank. emit(buf) receives the FINAL fp32 rank iterate
+// (canonical order, length V; raw rank, never contrib) while device buffers
+// are still alive.
 int gpu_pagerank_impl(Graph& g, const PrTeleport& p, double alpha, double tol,
                       int max_iter, int audit_interval,
-                      const std::function<void(const float*, bool)>& emit) {
+                      const std::function<void(const float*)>& emit) {
   Runtime& rt = Runtime::instance();
   const uint32_t V = g.V;
   if (V == 0) return 0;
@@ -128,6 +135,9 @@ int gpu_pagerank_impl(Graph& g, const PrTeleport& p, double alpha, double tol,
                       rt.alloc_scratch(std::size_t{V} * 4, "pr.buf1")};
   BufferPtr contrib =
       rescale ? dummy : rt.alloc_scratch(std::size_t{V} * 4, "pr.contrib");
+  // Rescaled iteration: raw rank written on audit boundaries (the output).
+  BufferPtr raw =
+      rescale ? rt.alloc_scratch(std::size_t{V} * 4, "pr.raw") : dummy;
   BufferPtr scalars = rt.alloc_scratch(MG_SCALARS_LEN * 4, "pr.iter_scalars");
   BufferPtr pvec_buf = dummy;
   BufferPtr dang_partials =
@@ -219,10 +229,12 @@ int gpu_pagerank_impl(Graph& g, const PrTeleport& p, double alpha, double tol,
     }
     for (int i = 0; i < k; ++i) {
       Buffer* out = buf[next].get();
+      const bool boundary = (i == k - 1);
       spmv.encode_iteration(cb, in_o, plan, base, cur, contrib.get(), out,
                             scalars.get(), pvec_buf.get(),
                             g.out_weight_sum.get(), weights, rescale,
-                            /*include_iso=*/(i == k - 1));
+                            (boundary && rescale) ? raw.get() : nullptr,
+                            /*include_iso=*/boundary);
       reduce.encode_pr_dangling(cb, base.alpha, base.one_minus_alpha,
                                 static_cast<float>(iso_p_sum),
                                 plan.n_active_dangling, plan.n_iso,
@@ -259,7 +271,9 @@ int gpu_pagerank_impl(Graph& g, const PrTeleport& p, double alpha, double tol,
     }
   }
 
-  emit(cur->as<float>(), done > 0 && rescale);
+  // Every batch ends on an audit boundary, so with done > 0 the raw buffer
+  // holds the final iterate in the rescaled iteration (cur holds contrib).
+  emit((done > 0 && rescale) ? raw->as<float>() : cur->as<float>());
   return done;
 }
 
@@ -285,26 +299,23 @@ int pagerank(Graph& g, const double* pvec_canon, double alpha, double tol,
     }
   }
   return gpu_pagerank_impl(
-      g, p, alpha, tol, max_iter, audit_interval,
-      [&](const float* rc, bool rescaled) {
-        const float* ows = g.out_weight_sum->as<float>();
+      g, p, alpha, tol, max_iter, audit_interval, [&](const float* rc) {
         parallel_for(g.V, [&](std::size_t b, std::size_t e) {
-          for (std::size_t i = b; i < e; ++i) {
-            float v = rc[i];
-            if (rescaled && ows[i] > 0.0f) v *= ows[i];
-            rank_canon[i] = static_cast<double>(v);
-          }
+          for (std::size_t i = b; i < e; ++i)
+            rank_canon[i] = static_cast<double>(rc[i]);
         });
       });
 }
 
 // Shared tile loop: iterate every tile to convergence/budget and hand the
-// FINAL interleaved tile state to on_tile(q0, lanes, rank_final, needs_unscale).
+// FINAL interleaved raw-rank tile state to on_tile(q0, lanes, rank_final).
+// In the rescaled iteration that is the raw buffer, where every lane's
+// final audit boundary (where it froze, or max_iter) wrote its raw rank.
 static int ppr_tiles(
     Graph& g, const uint32_t* seeds_canon, const float* seed_w,
     const uint64_t* offsets, uint32_t n_queries, double alpha, double tol,
     int max_iter, int audit_interval, const std::vector<uint32_t>& tile_q,
-    const std::function<void(uint32_t, uint32_t, Buffer*, bool)>& on_tile) {
+    const std::function<void(uint32_t, uint32_t, Buffer*)>& on_tile) {
   Runtime& rt = Runtime::instance();
   const uint32_t V = g.V;
   if (n_queries == 0 || V == 0) return 0;
@@ -314,11 +325,12 @@ static int ppr_tiles(
   const GpuGatherPlan& plan = g.gpu_gather_plan(Dir::in);
   const bool rescale = plan.ows_safe_rescale;
 
-  // Working-set guard: tile state is 2 * V * MG_PPR_TILE fp32 (3 in the rare
+  // Working-set guard: tile state is 3 * V * MG_PPR_TILE fp32 (two ping-pong
+  // buffers plus the raw output buffer, or the contrib buffer in the
   // extreme-weight fallback) on top of the resident IN-orientation CSR.
   if (rt.has_gpu()) {
     const uint64_t budget = rt.device()->recommendedMaxWorkingSetSize();
-    const uint64_t n_tile_bufs = rescale ? 2ull : 3ull;
+    const uint64_t n_tile_bufs = 3ull;
     const uint64_t need =
         n_tile_bufs * V * MG_PPR_TILE * sizeof(float) +
         (uint64_t{V} + 1) * sizeof(uint32_t) +
@@ -347,7 +359,11 @@ static int ppr_tiles(
                          rt.alloc_scratch(state * 4, "ppr.rank1")};
   BufferPtr contrib_b =
       rescale ? dummy : rt.alloc_scratch(state * 4, "ppr.contrib");
-  BufferPtr scalars_b = rt.alloc_scratch(MG_PPR_TILE * 4, "ppr.iter_scalars");
+  // Rescaled iteration: raw rank of the active lanes, written on audit
+  // boundaries; frozen lanes keep theirs. This is the tile's output.
+  BufferPtr raw_b = rescale ? rt.alloc_scratch(state * 4, "ppr.raw") : dummy;
+  BufferPtr scalars_b =
+      rt.alloc_scratch(MG_PPR_SCALARS_B_LEN * 4, "ppr.iter_scalars");
   BufferPtr dang_partials_b =
       (plan.n_active_dangling > ReduceEngine::kSingleTgMax)
           ? rt.alloc_scratch(
@@ -396,9 +412,19 @@ static int ppr_tiles(
         static_cast<uint32_t>(offsets[q0 + lanes] - s0);
 
     double dmass[MG_PPR_TILE] = {0.0};
+    double iso_w[MG_PPR_TILE] = {0.0};  // per-lane isolated-seed weight sum
     uint32_t* sv = seed_vertex->as<uint32_t>();
     uint32_t* sl = seed_lane->as<uint32_t>();
     float* sw = seed_weight->as<float>();
+    // Isolated slots of raw_b are zeroed once, by the first tile's
+    // tile_zero; afterwards only the previous tile's isolated seeds can be
+    // nonzero there (nothing else writes isolated slots), so clear just
+    // those on the host instead of re-zeroing every isolated vertex.
+    if (rescale && t > 0) {
+      float* rw = raw_b->as<float>();
+      for (const auto& [v, l] : iso_seeds)
+        rw[std::size_t{v} * MG_PPR_TILE + l] = 0.0f;
+    }
     iso_seeds.clear();
     for (uint32_t q = q0; q < q0 + lanes; ++q) {
       const uint32_t lane = q - q0;
@@ -411,14 +437,19 @@ static int ppr_tiles(
         sv[j] = v;
         sl[j] = lane | (is_iso ? MG_PPR_SEED_ISO_BIT : 0u);
         sw[j] = w;
-        if (is_iso) iso_seeds.emplace_back(v, lane);
+        if (is_iso) {
+          iso_seeds.emplace_back(v, lane);
+          iso_w[lane] += static_cast<double>(w);
+        }
         if (ows[v] == 0.0f) dmass[lane] += static_cast<double>(w);
       }
     }
     const bool has_iso_seed = !iso_seeds.empty();
     float* sc = scalars_b->as<float>();
-    for (uint32_t l = 0; l < MG_PPR_TILE; ++l)
+    for (uint32_t l = 0; l < MG_PPR_TILE; ++l) {
       sc[l] = static_cast<float>(dmass[l]);
+      sc[MG_PPR_TILE + l] = static_cast<float>(iso_w[l]);
+    }
 
     MGPprParams base{};
     base.alpha = static_cast<float>(alpha);
@@ -441,7 +472,8 @@ static int ppr_tiles(
         init.pad0 = plan.n_iso;
         init.pad1 = plan.off_iso;
         cb.dispatch(pso_tile_zero, &init, sizeof(init),
-                    {rank_b[0].get(), rank_b[1].get(), plan.vertices.get()},
+                    {rank_b[0].get(), rank_b[1].get(), plan.vertices.get(),
+                     (rescale && t == 0) ? raw_b.get() : rank_b[1].get()},
                     ceil_div_u32(V, MG_TG_SIZE), MG_TG_SIZE);
         init.count = seed_total;
         init.pad0 = rescale ? MG_PR_FLAG_RESCALE_OWS : 0u;
@@ -452,16 +484,16 @@ static int ppr_tiles(
                     ceil_div_u32(seed_total, MG_TG_SIZE), MG_TG_SIZE);
       }
       for (int i = 0; i < k; ++i) {
+        const bool boundary = (i == k - 1);
         spmv.encode_iteration_b(
             cb, in_o, plan, base, rank_b[cur].get(), contrib_b.get(),
             rank_b[cur ^ 1].get(), scalars_b.get(), g.out_weight_sum.get(),
             weights, seed_vertex.get(), seed_lane.get(), seed_weight.get(),
-            rescale);
-        reduce.encode_pr_dangling_b(
-            cb, base, plan.n_active_dangling, has_iso_seed,
-            plan.active_dangling.get(), rank_b[cur ^ 1].get(),
-            dang_partials_b.get(), seed_vertex.get(), seed_lane.get(),
-            scalars_b.get());
+            rescale, (boundary && rescale) ? raw_b.get() : nullptr);
+        reduce.encode_pr_dangling_b(cb, base, plan.n_active_dangling,
+                                    has_iso_seed, plan.active_dangling.get(),
+                                    rank_b[cur ^ 1].get(),
+                                    dang_partials_b.get(), scalars_b.get());
         cur ^= 1;
       }
       const uint32_t res_blocks = reduce.encode_residual_b(
@@ -509,7 +541,8 @@ static int ppr_tiles(
         r0[std::size_t{sv[j]} * MG_PPR_TILE + (sl[j] & 0xFFu)] = sw[j];
     }
 
-    on_tile(q0, lanes, rank_b[cur].get(), done > 0 && rescale);
+    on_tile(q0, lanes,
+            (done > 0 && rescale) ? raw_b.get() : rank_b[cur].get());
   }
   return max_iters;
 }
@@ -521,26 +554,16 @@ static int ppr_sink_tiles(
     int max_iter, int audit_interval, const std::vector<uint32_t>& tile_q,
     const std::function<void(uint32_t, const float*)>& sink) {
   std::vector<float> lane_scratch(g.V);
-  const float* ows = g.out_weight_sum->as<float>();
   return ppr_tiles(
       g, seeds_canon, seed_w, offsets, n_queries, alpha, tol, max_iter,
       audit_interval, tile_q,
-      [&](uint32_t q0, uint32_t lanes, Buffer* rank_final, bool needs_unscale) {
+      [&](uint32_t q0, uint32_t lanes, Buffer* rank_final) {
         const float* rc = rank_final->as<float>();
         for (uint32_t l = 0; l < lanes; ++l) {
           float* dst = lane_scratch.data();
           parallel_for(g.V, [&](std::size_t b, std::size_t e) {
-            if (needs_unscale) {
-              for (std::size_t v = b; v < e; ++v) {
-                float x = rc[v * MG_PPR_TILE + l];
-                const float w = ows[v];
-                if (w > 0.0f) x *= w;
-                dst[v] = x;
-              }
-            } else {
-              for (std::size_t v = b; v < e; ++v)
-                dst[v] = rc[v * MG_PPR_TILE + l];
-            }
+            for (std::size_t v = b; v < e; ++v)
+              dst[v] = rc[v * MG_PPR_TILE + l];
           });
           sink(q0 + l, dst);
         }
@@ -584,16 +607,9 @@ int ppr_topk_select(Graph& g, const uint32_t* seeds_canon, const float* seed_w,
   return ppr_tiles(
       g, seeds_canon, seed_w, offsets, n_queries, alpha, tol, max_iter,
       audit_interval, tile_q,
-      [&](uint32_t q0, uint32_t lanes, Buffer* rank_final, bool needs_unscale) {
+      [&](uint32_t q0, uint32_t lanes, Buffer* rank_final) {
         const uint32_t active_mask = (1u << lanes) - 1u;
-        MGTopkParams tp{V,
-                        k,
-                        cap,
-                        active_mask,
-                        0u,
-                        needs_unscale ? MG_TOPK_FLAG_UNSCALE_OWS : 0u,
-                        0u,
-                        0u};
+        MGTopkParams tp{V, k, cap, active_mask, 0u, 0u, 0u, 0u};
         std::memset(counters->data(), 0, MG_PPR_TILE * 4);
         std::memset(thresholds->data(), 0, MG_PPR_TILE * 4);
         std::memset(hist->data(), 0, MG_PPR_TILE * 256 * 4);
@@ -607,8 +623,8 @@ int ppr_topk_select(Graph& g, const uint32_t* seeds_canon, const float* seed_w,
         for (uint32_t pass = 0; pass < 4; ++pass) {
           tp.pass = pass;
           cb.dispatch(pso_hist, &tp, sizeof(tp),
-                      {rank_final, g.out_weight_sum.get(), thresholds.get(),
-                       select_state.get(), hist.get()},
+                      {rank_final, thresholds.get(), select_state.get(),
+                       hist.get()},
                       hist_tgs, MG_TG_SIZE);
           cb.dispatch(pso_digit, &tp, sizeof(tp),
                       {hist.get(), thresholds.get(), select_state.get()}, 1,
@@ -624,9 +640,13 @@ int ppr_topk_select(Graph& g, const uint32_t* seeds_canon, const float* seed_w,
         const uint32_t* thr = thresholds->as<uint32_t>();
         const uint32_t* cd = cands->as<uint32_t>();
         const uint32_t* canon_of = g.canon_of_user.data();
+        // Oracle fallbacks (n > cap) and strict-greater tie fills scan up
+        // to all V users; count them as V so such lanes run in parallel.
         uint64_t lane_work = 0;
-        for (uint32_t l = 0; l < lanes; ++l)
-          lane_work += cnt[l] > cap ? V : cnt[l];
+        for (uint32_t l = 0; l < lanes; ++l) {
+          const bool tie_fill = (thr[l] & MG_TOPK_STRICT_GT_BIT) != 0u;
+          lane_work += (cnt[l] > cap || tie_fill) ? V : cnt[l];
+        }
         lane_work *= std::bit_width(k);
         parallel_for(
             lanes,
@@ -738,23 +758,7 @@ int pagerank(Graph& g, const PagerankOpts& o, float* out_rank) {
     p.user_sum = p_sum;
     iters = gpu_pagerank_impl(
         g, p, o.alpha, o.tol, o.max_iter, aud,
-        [&](const float* rc, bool rescaled) {
-          if (!rescaled) {
-            boundary::canon_to_user(g, rc, out_rank);
-          } else {
-            const float* ows = g.out_weight_sum->as<float>();
-            const uint32_t* canon_of = g.canon_of_user.data();
-            parallel_for(g.V, [&](std::size_t b, std::size_t e) {
-              for (std::size_t u = b; u < e; ++u) {
-                const uint32_t c = canon_of[u];
-                float v = rc[c];
-                const float w = ows[c];
-                if (w > 0.0f) v *= w;
-                out_rank[u] = v;
-              }
-            });
-          }
-        });
+        [&](const float* rc) { boundary::canon_to_user(g, rc, out_rank); });
   } else {
     const std::vector<double> pvec =
         boundary::pvec_to_canon(g, o.personalization, p_sum);

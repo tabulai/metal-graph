@@ -109,9 +109,10 @@ struct GpuGatherPlan {
   uint32_t off_zact = 0, n_zact = 0;
   uint32_t off_iso = 0, n_iso = 0;
   uint32_t n_active_dangling = 0;
-  // True when every positive out_weight_sum lies in [1e-12, 1e12], so storing
-  // contrib = rank / ows in place and multiplying back by ows at the end
-  // cannot overflow or flush normal ranks to zero.
+  // True when every positive out_weight_sum lies in [1e-12, 1e12], so the
+  // GPU can iterate contrib = rank / ows in place without overflowing or
+  // flushing normal ranks to zero. Outputs come from the raw-rank buffer
+  // written on audit boundaries, never from contrib * ows.
   bool ows_safe_rescale = true;
 };
 
