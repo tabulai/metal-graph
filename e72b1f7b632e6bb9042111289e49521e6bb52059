@@ -1,0 +1,9 @@
+metal-graph macOS wheel smoke
+macOS=14.8.7
+arch=arm64
+mode=cpu
+ef7b9c285850abd2f11876c09193954903df048fc894387a1d2f3cd211354e75  wheelhouse/metal_graph-0.1.4-cp310-cp310-macosx_14_0_arm64.whl
+aca1b6d4ce889e8421e286edbb363c8a07da43b5022d22e46bff122c0a27d577  wheelhouse/metal_graph-0.1.4-cp311-cp311-macosx_14_0_arm64.whl
+829ed9cc491db14d2999f438cab5158e1f096bacd9f5fb526726c8934c2c87ce  wheelhouse/metal_graph-0.1.4-cp312-cp312-macosx_14_0_arm64.whl
+d400809687b7c477196ab9a89510ada3d53b32518e62a528fd4f7d071c1c77fa  wheelhouse/metal_graph-0.1.4-cp313-cp313-macosx_14_0_arm64.whl
+f5cdf529df630a782d4ac232b51ae20d6d69b645574e852c29b8bfb1d6cb9eb2  wheelhouse/metal_graph-0.1.4-cp314-cp314-macosx_14_0_arm64.whl
