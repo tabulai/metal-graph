@@ -25,6 +25,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -118,41 +119,11 @@ int gpu_pagerank_impl(Graph& g, const PrTeleport& p, double alpha, double tol,
   const uint32_t V = g.V;
   if (V == 0) return 0;
   if (audit_interval < 1) audit_interval = 1;
-  const Orientation& in_o = g.orientation(Dir::in);
-  const GpuGatherPlan& plan = g.gpu_gather_plan(Dir::in);
-  const bool rescale = plan.ows_safe_rescale;
-
-  SpmvEngine spmv(rt, g.weighted, p.uniform, /*batched=*/false);
-  ReduceEngine reduce(rt, /*batched=*/false);
-  MTL::ComputePipelineState* pso_init_u =
-      p.uniform ? rt.pipeline("mg_pr_init_uniform_contrib") : nullptr;
-  MTL::ComputePipelineState* pso_init_p =
-      (!p.uniform && rescale) ? rt.pipeline("mg_pr_init_pvec_contrib")
-                              : nullptr;
-
+  const bool rescale = g.ows_safe_rescale;
   BufferPtr dummy = rt.dummy();
   BufferPtr buf[2] = {rt.alloc_scratch(std::size_t{V} * 4, "pr.buf0"),
                       rt.alloc_scratch(std::size_t{V} * 4, "pr.buf1")};
-  BufferPtr contrib =
-      rescale ? dummy : rt.alloc_scratch(std::size_t{V} * 4, "pr.contrib");
-  // Rescaled iteration: raw rank written on audit boundaries (the output).
-  BufferPtr raw =
-      rescale ? rt.alloc_scratch(std::size_t{V} * 4, "pr.raw") : dummy;
-  BufferPtr scalars = rt.alloc_scratch(MG_SCALARS_LEN * 4, "pr.iter_scalars");
   BufferPtr pvec_buf = dummy;
-  BufferPtr dang_partials =
-      (plan.n_active_dangling > ReduceEngine::kSingleTgMax)
-          ? rt.alloc_scratch(
-                std::size_t{ReduceEngine::n_blocks(plan.n_active_dangling)} * 4,
-                "pr.dangling_partials")
-          : dummy;
-  const uint32_t n_active_v = plan.off_iso;
-  BufferPtr res_partials =
-      n_active_v
-          ? rt.alloc_scratch(
-                std::size_t{ReduceEngine::n_blocks(n_active_v)} * 4,
-                "pr.residual_partials")
-          : dummy;
 
   const float* p_user = p.user;
   const double p_sum = p.user_sum;
@@ -173,6 +144,63 @@ int gpu_pagerank_impl(Graph& g, const PrTeleport& p, double alpha, double tol,
     });
     if (!rescale) cur = pvec_buf.get();
   }
+
+  MGPrParams base{};
+  base.alpha = static_cast<float>(alpha);
+  base.one_minus_alpha = static_cast<float>(1.0 - alpha);
+  base.p_uniform = static_cast<float>(1.0 / static_cast<double>(V));
+  base.v_count = V;
+  auto encode_initial_rank = [&](CommandBatch& cb) {
+    MGPrParams ip = base;
+    ip.count = V;
+    const uint32_t groups = ceil_div_u32(V, MG_TG_SIZE);
+    if (p.uniform) {
+      ip.pad0 = rescale ? 1u : 0u;
+      cb.dispatch(rt.pipeline("mg_pr_init_uniform_contrib"), &ip, sizeof(ip),
+                  {g.out_weight_sum.get(), cur}, groups, MG_TG_SIZE);
+    } else if (rescale) {
+      cb.dispatch(rt.pipeline("mg_pr_init_pvec_contrib"), &ip, sizeof(ip),
+                  {pvec_buf.get(), g.out_weight_sum.get(), cur}, groups,
+                  MG_TG_SIZE);
+    }
+  };
+
+  // Overlap the first Metal submission with the lazy transpose, gather
+  // plan, and pipeline setup. Once the queue has seen work, initialization
+  // stays in the first iteration batch to avoid a second submission.
+  const bool early_init =
+      max_iter > 0 && (p.uniform || rescale) && !rt.has_submitted_commands();
+  std::optional<CommandBatch> initial_batch;
+  if (early_init) {
+    initial_batch.emplace(rt);
+    encode_initial_rank(*initial_batch);
+    initial_batch->commit();
+  }
+
+  const Orientation& in_o = g.orientation(Dir::in);
+  const GpuGatherPlan& plan = g.gpu_gather_plan(Dir::in);
+  SpmvEngine spmv(rt, g.weighted, p.uniform, /*batched=*/false);
+  ReduceEngine reduce(rt, /*batched=*/false);
+
+  BufferPtr contrib =
+      rescale ? dummy : rt.alloc_scratch(std::size_t{V} * 4, "pr.contrib");
+  // Rescaled iteration: raw rank written on audit boundaries (the output).
+  BufferPtr raw =
+      rescale ? rt.alloc_scratch(std::size_t{V} * 4, "pr.raw") : dummy;
+  BufferPtr scalars = rt.alloc_scratch(MG_SCALARS_LEN * 4, "pr.iter_scalars");
+  BufferPtr dang_partials =
+      (plan.n_active_dangling > ReduceEngine::kSingleTgMax)
+          ? rt.alloc_scratch(
+                std::size_t{ReduceEngine::n_blocks(plan.n_active_dangling)} * 4,
+                "pr.dangling_partials")
+          : dummy;
+  const uint32_t n_active_v = plan.off_iso;
+  BufferPtr res_partials =
+      n_active_v
+          ? rt.alloc_scratch(
+                std::size_t{ReduceEngine::n_blocks(n_active_v)} * 4,
+                "pr.residual_partials")
+          : dummy;
 
   double d0 = 0.0;
   double iso_p_sum = 0.0;
@@ -196,37 +224,20 @@ int gpu_pagerank_impl(Graph& g, const PrTeleport& p, double alpha, double tol,
   sc[MG_SCALAR_ISO_SCALE_PREV] = 1.0f;
   sc[3] = 0.0f;
 
-  MGPrParams base{};
-  base.alpha = static_cast<float>(alpha);
-  base.one_minus_alpha = static_cast<float>(1.0 - alpha);
-  base.p_uniform = static_cast<float>(1.0 / static_cast<double>(V));
-  base.v_count = V;
-
   Buffer* weights =
       (g.weighted && in_o.weights) ? in_o.weights.get() : dummy.get();
 
   Buffer* prev = nullptr;
   int next = (cur == buf[0].get()) ? 1 : 0;
   int done = 0;
+  if (initial_batch) {
+    initial_batch->wait();
+    initial_batch.reset();
+  }
   while (done < max_iter) {
     const int k = boundary::next_audit_batch(done, max_iter, audit_interval);
     CommandBatch cb(rt);
-    if (done == 0) {
-      if (p.uniform) {
-        MGPrParams ip = base;
-        ip.count = V;
-        ip.pad0 = rescale ? 1u : 0u;
-        cb.dispatch(pso_init_u, &ip, sizeof(ip),
-                    {g.out_weight_sum.get(), cur}, ceil_div_u32(V, MG_TG_SIZE),
-                    MG_TG_SIZE);
-      } else if (rescale) {
-        MGPrParams ip = base;
-        ip.count = V;
-        cb.dispatch(pso_init_p, &ip, sizeof(ip),
-                    {pvec_buf.get(), g.out_weight_sum.get(), cur},
-                    ceil_div_u32(V, MG_TG_SIZE), MG_TG_SIZE);
-      }
-    }
+    if (done == 0 && !early_init) encode_initial_rank(cb);
     for (int i = 0; i < k; ++i) {
       Buffer* out = buf[next].get();
       const bool boundary = (i == k - 1);
@@ -323,7 +334,7 @@ static int ppr_tiles(
   const Orientation& in_o = g.orientation(Dir::in);
   const Orientation& out_o = g.orientation(Dir::out);
   const GpuGatherPlan& plan = g.gpu_gather_plan(Dir::in);
-  const bool rescale = plan.ows_safe_rescale;
+  const bool rescale = g.ows_safe_rescale;
 
   // Working-set guard: tile state is 3 * V * MG_PPR_TILE fp32 (two ping-pong
   // buffers plus the raw output buffer, or the contrib buffer in the

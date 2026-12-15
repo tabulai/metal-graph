@@ -17,7 +17,7 @@
 import numpy as np
 import pytest
 
-from conftest import has_gpu
+from conftest import has_gpu, run_python
 
 mg = pytest.importorskip("metal_graph")
 
@@ -37,6 +37,67 @@ def gpu_env(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     yield monkeypatch
     mg.set_execution("auto")
+
+
+
+@pytest.mark.parametrize("personalized", [False, True])
+def test_first_gpu_pagerank_and_parallel_gather_match_repeated_runs(
+        gpu_env, personalized):
+    # A fresh process exercises the early initialization dispatch. Rebuild
+    # the graph with one host thread so the serial and parallel gather plans
+    # must agree, including tiled rows in different chunks.
+    run = run_python(f"""
+import os
+
+import metal_graph as mg
+import numpy as np
+
+cycle = np.arange(60_000, dtype=np.uint32)
+spokes = np.arange(5_000, dtype=np.uint32)
+hubs = np.array([13_000, 31_000, 49_000], dtype=np.uint32)
+extra_src = np.arange(6_000, 12_000, dtype=np.uint32)
+src = np.concatenate([cycle, np.tile(spokes, hubs.size), extra_src])
+dst = np.concatenate([np.roll(cycle, -1), np.repeat(hubs, spokes.size),
+                      60_000 + extra_src % 1_300])
+weights = None
+personalization = None
+if {personalized!r}:
+    weights = np.ones(src.size, dtype=np.float32)
+    weights[::131] = 0.0
+    personalization = {{0: 0.75, 69_990: 0.25}}
+
+def build():
+    return mg.Graph.from_edges(src, dst, weights=weights, num_vertices=70_000)
+
+def pagerank(graph):
+    ranks = mg.pagerank(graph, personalization=personalization,
+                        tol=1e-10, max_iter=17)
+    info = mg.last_run_info()
+    assert info["path"] == "gpu"
+    return ranks, info["iterations"]
+
+def ppr(graph):
+    return mg.ppr_topk(graph, [0, 49_000, 69_990], [1.0, 1.0, 1.0],
+                       [0, 2, 3], k=32, max_iter=9)
+
+mg.set_execution("gpu")
+parallel = build()
+first_ranks, first_iters = pagerank(parallel)
+repeat_ranks, repeat_iters = pagerank(parallel)
+assert first_iters == repeat_iters
+np.testing.assert_array_equal(first_ranks, repeat_ranks)
+ids, scores = ppr(parallel)
+
+os.environ["MG_THREADS"] = "1"
+serial = build()
+serial_ranks, serial_iters = pagerank(serial)
+assert first_iters == serial_iters
+np.testing.assert_array_equal(first_ranks, serial_ranks)
+serial_ids, serial_scores = ppr(serial)
+np.testing.assert_array_equal(ids, serial_ids)
+np.testing.assert_array_equal(scores, serial_scores)
+""", {"MG_REQUIRE_GPU": "1", "MG_THREADS": "4", "MG_DEBUG_POISON_SCRATCH": "1"})
+    assert run.returncode == 0, run.stdout + run.stderr
 
 
 def _star(n_leaves, first_leaf=1, n_vertices=None, weighted=False):

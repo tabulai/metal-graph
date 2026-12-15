@@ -4,6 +4,12 @@ All notable changes to metal-graph are documented here.
 
 ## Unreleased
 
+## 0.1.4 — 2026-12-14
+
+- Reduced first-call GPU PageRank latency by overlapping initial Metal
+  submission with transpose and pipeline setup. GPU gather plans now build
+  in parallel with deterministic vertex and tile order.
+
 ## 0.1.3 — 2026-12-14
 
 - Performance: GPU PageRank, personalized PageRank, batched `ppr_topk` and

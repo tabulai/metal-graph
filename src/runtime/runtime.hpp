@@ -96,6 +96,7 @@ class Runtime {
   static Runtime& instance();
 
   bool has_gpu() const;
+  bool has_submitted_commands() const;
   MTL::Device* device() const;        // nullptr in CPU-only mode
   MTL::CommandQueue* queue() const;   // nullptr in CPU-only mode
 
@@ -166,6 +167,8 @@ class Runtime {
   Runtime& operator=(const Runtime&) = delete;
 
  private:
+  friend class CommandBatch;
+
   Runtime();
   BufferPtr make_buffer(std::size_t bytes, const char* label, bool zero);
   struct Impl;
@@ -199,7 +202,11 @@ class CommandBatch {
 
   void break_encoder();  // end current encoder; next dispatch opens a new one
 
-  // Commit, wait, and surface MTLCommandBuffer errors as mg::Error.
+  // After commit(), wait() surfaces GPU errors. Destruction waits if a
+  // submitted batch has not been waited on, including on exceptional exit.
+  // Keep any scratch buffers bound to the batch alive until then.
+  void commit();
+  void wait();
   void commit_and_wait();
 
  private:

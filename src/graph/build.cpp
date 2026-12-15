@@ -6,12 +6,14 @@
 #include "graph.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <memory>
 #include <numeric>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../kernels/mg_params.h"
@@ -332,6 +334,7 @@ std::shared_ptr<Graph> Graph::build(const uint32_t* src, const uint32_t* dst,
   if (g->weighted) {
     const float* wp = g->out_.weights->as<float>();
     std::atomic<bool> bad_weight_sum{false};
+    std::atomic<bool> unsafe_rescale{false};
     parallel_for(
         V,
         [&](std::size_t b, std::size_t e) {
@@ -348,13 +351,18 @@ std::shared_ptr<Graph> Graph::build(const uint32_t* src, const uint32_t* dst,
             // contribution while the host skips it in dangling_list —
             // silent mass loss. Flushing here classifies such vertices as
             // dangling on BOTH paths.
-            ows[c] = (s < FLT_MIN) ? 0.0f : s;
+            const float w = (s < FLT_MIN) ? 0.0f : s;
+            ows[c] = w;
+            if (w > 0.0f && (w < 1e-12f || w > 1e12f)) {
+              unsafe_rescale.store(true, std::memory_order_relaxed);
+            }
           }
         },
         work_grain(V, uint64_t(V) + e_stored));
     if (bad_weight_sum.load(std::memory_order_relaxed))
       throw_invalid(
           "outgoing edge weights must have a finite float32 sum per vertex");
+    g->ows_safe_rescale = !unsafe_rescale.load(std::memory_order_relaxed);
   } else {
     parallel_for(V, [&](std::size_t b, std::size_t e) {
       for (std::size_t c = b; c < e; ++c)
@@ -439,64 +447,116 @@ const CpuGatherPlan& Graph::cpu_gather_plan(Dir d) {
 
 namespace {
 
+enum GpuGatherBin : uint8_t {
+  kGpuTiled,
+  kGpuTg,
+  kGpuSg32,
+  kGpuSg16,
+  kGpuSg8,
+  kGpuSg4,
+  kGpuThread,
+  kGpuZeroActive,
+  kGpuIsolated,
+  kGpuBinCount,
+};
+
+GpuGatherBin gpu_gather_bin(uint32_t degree, bool isolated) {
+  if (degree >= MG_PR_TILED_MIN) return kGpuTiled;
+  if (degree >= MG_PR_TG_MIN) return kGpuTg;
+  if (degree >= MG_PR_SG32_MIN) return kGpuSg32;
+  if (degree >= MG_PR_SG16_MIN) return kGpuSg16;
+  if (degree >= MG_PR_SG8_MIN) return kGpuSg8;
+  if (degree >= MG_PR_SG4_MIN) return kGpuSg4;
+  if (degree != 0) return kGpuThread;
+  return isolated ? kGpuIsolated : kGpuZeroActive;
+}
+
+struct GpuGatherChunk {
+  std::array<uint32_t, kGpuBinCount> vertices{};
+  uint32_t tiles = 0;
+  uint32_t active_dangling = 0;
+};
+
 GpuGatherPlan build_gpu_gather_plan(const Orientation& o,
                                     const uint32_t* out_row, const float* ows,
                                     uint32_t V, bool split_isolated) {
   Runtime& rt = Runtime::instance();
   GpuGatherPlan p;
   const uint32_t* row = o.row_offsets->as<uint32_t>();
+  // Count in contiguous ranges, then give each range a disjoint span of
+  // each list. Prefixing in range order keeps the lists in canonical order
+  // regardless of thread count or scheduling.
+  const std::size_t chunks = parallel_chunks(V, 16384);
+  const std::size_t per_chunk = (std::size_t{V} + chunks - 1) / chunks;
+  std::vector<GpuGatherChunk> ranges(chunks);
+  auto for_chunks = [&](const auto& fn) {
+    parallel_for(
+        chunks,
+        [&](std::size_t cb, std::size_t ce) {
+          for (std::size_t c = cb; c < ce; ++c) {
+            const auto begin = static_cast<uint32_t>(c * per_chunk);
+            const auto end = static_cast<uint32_t>(
+                std::min<std::size_t>(V, (c + 1) * per_chunk));
+            fn(ranges[c], begin, end);
+          }
+        },
+        1);
+  };
+  auto bin_of = [&](uint32_t v, uint32_t degree) {
+    return gpu_gather_bin(
+        degree, split_isolated && degree == 0 && out_row[v] == out_row[v + 1]);
+  };
 
-  uint32_t n_tiled = 0, n_tg = 0, n_sg32 = 0, n_sg16 = 0, n_sg8 = 0, n_sg4 = 0,
-           n_th = 0, n_zact = 0, n_iso = 0, n_ad = 0;
-  uint64_t n_tiles64 = 0;
-  bool safe_rescale = true;
-  for (uint32_t v = 0; v < V; ++v) {
-    const uint32_t d = row[v + 1] - row[v];
-    const bool iso = split_isolated && d == 0 && (out_row[v + 1] == out_row[v]);
-    const float w = ows[v];
-    if (w > 0.0f && (w < 1e-12f || w > 1e12f)) safe_rescale = false;
-    if (w == 0.0f && !iso) ++n_ad;
-    if (d >= MG_PR_TILED_MIN) {
-      ++n_tiled;
-      n_tiles64 += (uint64_t(d) + MG_PR_TILE_EDGES - 1) / MG_PR_TILE_EDGES;
-    } else if (d >= MG_PR_TG_MIN)
-      ++n_tg;
-    else if (d >= MG_PR_SG32_MIN)
-      ++n_sg32;
-    else if (d >= MG_PR_SG16_MIN)
-      ++n_sg16;
-    else if (d >= MG_PR_SG8_MIN)
-      ++n_sg8;
-    else if (d >= MG_PR_SG4_MIN)
-      ++n_sg4;
-    else if (d >= 1u)
-      ++n_th;
-    else if (!iso)
-      ++n_zact;
-    else
-      ++n_iso;
+  for_chunks([&](GpuGatherChunk& range, uint32_t begin, uint32_t end) {
+    GpuGatherChunk count;
+    for (uint32_t v = begin; v < end; ++v) {
+      const uint32_t degree = row[v + 1] - row[v];
+      const GpuGatherBin bin = bin_of(v, degree);
+      ++count.vertices[bin];
+      if (bin == kGpuTiled) count.tiles += ceil_div_u32(degree, MG_PR_TILE_EDGES);
+      if (ows[v] == 0.0f && bin != kGpuIsolated) ++count.active_dangling;
+    }
+    range = count;
+  });
+
+  GpuGatherChunk total;
+  for (auto& range : ranges) {
+    for (std::size_t bin = 0; bin < kGpuBinCount; ++bin) {
+      range.vertices[bin] = std::exchange(
+          total.vertices[bin], total.vertices[bin] + range.vertices[bin]);
+    }
+    range.tiles = std::exchange(total.tiles, total.tiles + range.tiles);
+    range.active_dangling = std::exchange(
+        total.active_dangling, total.active_dangling + range.active_dangling);
+  }
+  std::array<uint32_t, kGpuBinCount> offsets;
+  std::exclusive_scan(total.vertices.begin(), total.vertices.end(),
+                      offsets.begin(), 0u);
+  for (auto& range : ranges) {
+    for (std::size_t bin = 0; bin < kGpuBinCount; ++bin) {
+      range.vertices[bin] += offsets[bin];
+    }
   }
 
-  p.n_tiled = n_tiled;
-  p.n_tiles = static_cast<uint32_t>(n_tiles64);
-  p.off_tg = n_tiled;
-  p.n_tg = n_tg;
-  p.off_sg32 = p.off_tg + n_tg;
-  p.n_sg32 = n_sg32;
-  p.off_sg16 = p.off_sg32 + n_sg32;
-  p.n_sg16 = n_sg16;
-  p.off_sg8 = p.off_sg16 + n_sg16;
-  p.n_sg8 = n_sg8;
-  p.off_sg4 = p.off_sg8 + n_sg8;
-  p.n_sg4 = n_sg4;
-  p.off_th = p.off_sg4 + n_sg4;
-  p.n_th = n_th;
-  p.off_zact = p.off_th + n_th;
-  p.n_zact = n_zact;
-  p.off_iso = p.off_zact + n_zact;
-  p.n_iso = n_iso;
-  p.n_active_dangling = n_ad;
-  p.ows_safe_rescale = safe_rescale;
+  p.n_tiled = total.vertices[kGpuTiled];
+  p.n_tiles = total.tiles;
+  p.off_tg = offsets[kGpuTg];
+  p.n_tg = total.vertices[kGpuTg];
+  p.off_sg32 = offsets[kGpuSg32];
+  p.n_sg32 = total.vertices[kGpuSg32];
+  p.off_sg16 = offsets[kGpuSg16];
+  p.n_sg16 = total.vertices[kGpuSg16];
+  p.off_sg8 = offsets[kGpuSg8];
+  p.n_sg8 = total.vertices[kGpuSg8];
+  p.off_sg4 = offsets[kGpuSg4];
+  p.n_sg4 = total.vertices[kGpuSg4];
+  p.off_th = offsets[kGpuThread];
+  p.n_th = total.vertices[kGpuThread];
+  p.off_zact = offsets[kGpuZeroActive];
+  p.n_zact = total.vertices[kGpuZeroActive];
+  p.off_iso = offsets[kGpuIsolated];
+  p.n_iso = total.vertices[kGpuIsolated];
+  p.n_active_dangling = total.active_dangling;
 
   BufferPtr dummy = rt.dummy();
   p.vertices = V ? rt.alloc(sizeof(uint32_t) * uint64_t(V), "mg_gpu_wl") : dummy;
@@ -507,59 +567,38 @@ GpuGatherPlan build_gpu_gather_plan(const Orientation& o,
       p.n_tiles ? rt.alloc(sizeof(uint32_t) * p.n_tiles, "mg_gpu_tfirst")
                 : dummy;
   p.tiled_tile_off =
-      n_tiled ? rt.alloc(sizeof(uint32_t) * (uint64_t(n_tiled) + 1),
-                         "mg_gpu_toff")
-              : dummy;
+      p.n_tiled ? rt.alloc(sizeof(uint32_t) * (uint64_t(p.n_tiled) + 1),
+                           "mg_gpu_toff")
+                : dummy;
   p.active_dangling =
-      n_ad ? rt.alloc(sizeof(uint32_t) * n_ad, "mg_gpu_adangling") : dummy;
+      p.n_active_dangling
+          ? rt.alloc(sizeof(uint32_t) * p.n_active_dangling, "mg_gpu_adangling")
+          : dummy;
 
-  uint32_t* wl = V ? p.vertices->as<uint32_t>() : nullptr;
-  uint32_t* pt_tiled = wl;
-  uint32_t* pt_tg = wl + p.off_tg;
-  uint32_t* pt_32 = wl + p.off_sg32;
-  uint32_t* pt_16 = wl + p.off_sg16;
-  uint32_t* pt_8 = wl + p.off_sg8;
-  uint32_t* pt_4 = wl + p.off_sg4;
-  uint32_t* pt_th = wl + p.off_th;
-  uint32_t* pt_za = wl + p.off_zact;
-  uint32_t* pt_iso = wl + p.off_iso;
-  uint32_t* pto = p.n_tiles ? p.tile_owner->as<uint32_t>() : nullptr;
-  uint32_t* ptf = p.n_tiles ? p.tile_first_edge->as<uint32_t>() : nullptr;
-  uint32_t* pgo = n_tiled ? p.tiled_tile_off->as<uint32_t>() : nullptr;
-  uint32_t* pad = n_ad ? p.active_dangling->as<uint32_t>() : nullptr;
-
-  uint32_t gi = 0, ti = 0;
-  for (uint32_t v = 0; v < V; ++v) {
-    const uint32_t d = row[v + 1] - row[v];
-    const bool iso = split_isolated && d == 0 && (out_row[v + 1] == out_row[v]);
-    if (ows[v] == 0.0f && !iso) *pad++ = v;
-    if (d >= MG_PR_TILED_MIN) {
-      pgo[gi] = ti;
-      *pt_tiled++ = v;
-      for (uint32_t e = row[v]; e < row[v + 1]; e += MG_PR_TILE_EDGES) {
-        pto[ti] = gi;
-        ptf[ti] = e;
-        ++ti;
+  uint32_t* vertices = p.vertices->as<uint32_t>();
+  uint32_t* tile_owner = p.tile_owner->as<uint32_t>();
+  uint32_t* tile_first = p.tile_first_edge->as<uint32_t>();
+  uint32_t* tiled_off = p.tiled_tile_off->as<uint32_t>();
+  uint32_t* active_dangling = p.active_dangling->as<uint32_t>();
+  for_chunks([&](const GpuGatherChunk& range, uint32_t begin, uint32_t end) {
+    GpuGatherChunk next = range;
+    for (uint32_t v = begin; v < end; ++v) {
+      const GpuGatherBin bin = bin_of(v, row[v + 1] - row[v]);
+      const uint32_t slot = next.vertices[bin]++;
+      vertices[slot] = v;
+      if (ows[v] == 0.0f && bin != kGpuIsolated) {
+        active_dangling[next.active_dangling++] = v;
       }
-      ++gi;
-    } else if (d >= MG_PR_TG_MIN)
-      *pt_tg++ = v;
-    else if (d >= MG_PR_SG32_MIN)
-      *pt_32++ = v;
-    else if (d >= MG_PR_SG16_MIN)
-      *pt_16++ = v;
-    else if (d >= MG_PR_SG8_MIN)
-      *pt_8++ = v;
-    else if (d >= MG_PR_SG4_MIN)
-      *pt_4++ = v;
-    else if (d >= 1u)
-      *pt_th++ = v;
-    else if (!iso)
-      *pt_za++ = v;
-    else
-      *pt_iso++ = v;
-  }
-  if (n_tiled) pgo[gi] = ti;
+      if (bin == kGpuTiled) {
+        tiled_off[slot] = next.tiles;
+        for (uint32_t e = row[v]; e < row[v + 1]; e += MG_PR_TILE_EDGES) {
+          tile_owner[next.tiles] = slot;
+          tile_first[next.tiles++] = e;
+        }
+      }
+    }
+  });
+  if (p.n_tiled) tiled_off[p.n_tiled] = p.n_tiles;
   return p;
 }
 
